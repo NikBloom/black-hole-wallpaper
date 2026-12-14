@@ -1,5 +1,7 @@
 # Black hole wallpaper
 
+![Preview of the black hole wallpaper](assets/preview.jpg)
+
 An animated black hole that loops, for use as a desktop wallpaper or a web page background.
 It is a single HTML file with no dependencies and it makes no network requests.
 
