@@ -55,7 +55,7 @@ uniform vec3  uPos, uRight, uUp, uFwd;
 uniform float uTanHalf;
 out vec4 outColor;
 
-const float RS = 1.0;                 // black-hole radius (unit of length)
+const float RS = 0.7;                 // black-hole radius. Capture radius is 2.598*RS = 1.82, which stays inside the disk inner edge R1 so the shadow never cuts into the disk sides
 const float R1 = 2.2, R2 = 5.2;       // disk inner/outer radius, same ratios as the original
 const float PERIOD = 1.0;
 
