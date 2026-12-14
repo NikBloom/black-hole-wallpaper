@@ -121,7 +121,8 @@ vec4 diskShade(vec3 h) {
   vec2 g = grains(ang, r);
 
   float shade = 0.75 + 0.5 * g.y + 0.9 * g.x;
-  vec3 col = vec3(1.0, r, 0.2) * shade;
+  // Green is held lower than the original (1, r, 0.2) so the disk reads orange instead of yellow.
+  vec3 col = vec3(1.0, 0.18 + 0.48 * r, 0.08) * shade;
   col += vec3(0.5, 0.4, 0.2) * (1.0 - smoothstep(0.0, 0.2, r - 0.44));   // hotter inner edge
   return vec4(col, clamp(r + 0.25 * g.x, 0.0, 1.0) * edge);
 }
