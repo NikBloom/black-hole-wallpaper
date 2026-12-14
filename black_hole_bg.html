@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Black hole background</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* One full-window canvas on a black page. */
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* ===========================================================================
+   Looping black hole background. Fixed camera, one full-screen shader, no ray-marching loop
+   (each pixel is a closed-form estimate), 30 fps cap, pauses when the page is hidden.
+   Change the CONFIG block to adjust the angle, speed and cost.
+   =========================================================================== */
+const CONFIG = {
+  // --- camera (fixed). Units: the black hole's radius = 1. ---
+  elevationDeg: 11,     // how far above the disk plane the camera sits (0 = edge-on, 90 = top-down)
+  azimuthDeg:   0,      // spin the view around the hole
+  distance:     18,     // camera distance (bigger = hole looks smaller)
+  fovDeg:       50,
+  rollDeg:      -8,     // tilt of the whole picture
+  lookOffsetX:  0.0,    // shift the hole left/right in frame (-1..1)
+  lookOffsetY:  0.0,    // shift up/down
+
+  // --- motion ---
+  loopSeconds:  120,    // the motion repeats exactly every N seconds
+  spin:         3,      // inner edge revolutions per loop (speed = spin*2*pi/loopSeconds). Outer rings turn fewer times.
+
+  // --- cost ---
+  fps:          30,     // frame-rate cap (24 is even lighter)
+  renderScale:  0.75,   // internal resolution vs the window (1 = full, 0.5 = quarter the pixels)
+  maxWidth:     1920    // never render wider than this many pixels
+};
+
+const VERT = `#version 300 es
+// Full-screen triangle from gl_VertexID, so no vertex buffers are needed.
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const FRAG = `#version 300 es
+precision highp float;   // the hash noise needs this (mediump gives blocky artifacts)
+uniform vec2  uRes;
+uniform float uTime;      // seconds, already wrapped by JS to one loop period
+uniform float uPhase;     // 0..1 position inside the loop
+uniform float uSpin;
+uniform vec3  uPos, uRight, uUp, uFwd;
+uniform float uTanHalf;
+out vec4 outColor;
+
+const float RS = 1.0;                 // black-hole radius (unit of length)
+const float R1 = 2.2, R2 = 5.2;       // disk inner/outer radius, same ratios as the original
+const float PERIOD = 1.0;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+// Smooth value noise. A raw hash aliases badly at high frequency.
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1, 0)), f.x),
+             mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), f.x), f.y);
+}
+
+// Orbiting gas grains. The disk is split into thin rings and each ring turns as a rigid body by a
+// whole number of revolutions per loop (inner rings more, outer rings fewer). Smooth differential
+// rotation would shear the pattern into streaks over time, and a rigid ring does not. The loop
+// also closes exactly. The noise wraps around each ring, so there is no seam.
+vec2 grains(float ang, float r) {
+  float rb   = r * 42.0;
+  float ring = floor(rb);
+  float rn   = max((ring + 0.5) / 42.0, 0.44);
+  float n    = max(1.0, floor(uSpin * pow(0.44 / rn, 1.5) + 0.5));   // whole revolutions per loop
+  float a    = ang - 6.28318 * n * uPhase;
+  float u    = fract(a / 6.28318);                                   // 0..1 around the ring
+
+  // Fine sparkles: M cells around the ring, smooth (periodic) interpolation between cells.
+  float M  = floor(26.0 + 60.0 * rn);
+  float x  = u * M, i0 = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  float g = mix(hash21(vec2(mod(i0, M), ring)), hash21(vec2(mod(i0 + 1.0, M), ring)), f);
+  float grain = smoothstep(0.78, 1.0, g);
+
+  // Broader streaky clumps: fewer cells, shared by groups of three rings.
+  float M2 = max(4.0, floor(M / 3.5));
+  float x2 = u * M2, j0 = floor(x2), f2 = fract(x2);
+  f2 = f2 * f2 * (3.0 - 2.0 * f2);
+  float ring2 = floor(ring / 3.0) + 101.0;
+  float clump = mix(hash21(vec2(mod(j0, M2), ring2)), hash21(vec2(mod(j0 + 1.0, M2), ring2)), f2);
+  return vec2(grain, clump);
+}
+
+// Disk colour: the original (1, r, 0.2) with alpha r, plus orbiting grains (see grains() above).
+vec4 diskShade(vec3 h, float loopT) {
+  float rr = length(h.xz);
+  if (rr < R1 || rr > R2) return vec4(0.0);
+  float r = rr / R2;
+  float ang = atan(h.z, h.x);
+
+  vec2 g = grains(ang, r);
+
+  float shade = 0.75 + 0.5 * g.y + 0.9 * g.x;
+  vec3 col = vec3(1.0, r, 0.2) * shade;
+  col += vec3(0.5, 0.4, 0.2) * (1.0 - smoothstep(0.0, 0.2, r - 0.44));   // hotter inner edge
+  return vec4(col, clamp(r + 0.25 * g.x, 0.0, 1.0));
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
+  vec3 d = normalize(uv.x * uTanHalf * uRight + uv.y * uTanHalf * uUp + uFwd);
+  vec3 o = uPos;                                   // hole at the origin
+
+  float t0 = -dot(o, d);                           // >0: ray passes the hole going outward
+  vec3  pc = o + d * max(t0, 0.0);                 // closest approach
+  float b  = length(pc);                           // impact parameter
+  float bc = 2.598 * RS;                           // photon-capture radius
+  bool captured = (t0 > 0.0) && (b < bc);
+
+  // One bend of the ray at closest approach (deflection about 2 rs / b). Cheap stand-in for lensing.
+  vec3 inward = -pc / max(b, 1e-3);
+  float defl = clamp(2.0 * RS / max(b, 1e-3), 0.0, 2.2);
+  vec3 d2 = (t0 > 0.0) ? normalize(d + inward * defl) : d;
+
+  // Near-side disk (straight ray, before closest approach).
+  vec4 disk = vec4(0.0);
+  if (abs(d.y) > 1e-5) {
+    float t = -o.y / d.y;
+    if (t > 0.0 && (t < t0 || t0 <= 0.0)) disk = diskShade(o + d * t, 1.0);
+  }
+  // Far side of the disk, bent up over the hole.
+  if (!captured && t0 > 0.0 && disk.a <= 0.0 && abs(d2.y) > 1e-5) {
+    float t2 = -pc.y / d2.y;
+    if (t2 > 0.0) disk = diskShade(pc + d2 * t2, 1.0);
+  }
+
+  vec3 col = vec3(0.0);
+  if (!captured) {
+    // Faint warm halo around the shadow, then the stars.
+    float halo = exp(-(b - bc) * 1.6) * (t0 > 0.0 ? 1.0 : 0.0);
+    col += vec3(1.0, 0.7, 0.4) * halo * 0.22;
+    // Stars sit on a 3D cell grid (a lat/long grid streaks near the poles).
+    // Each one has its own size, brightness and tint, and twinkles a little.
+    vec3 q = d2 * 200.0;
+    vec3 sc = floor(q);
+    vec2 key = sc.xy + sc.z * 7.31;
+    float h = hash21(key);
+    if (h > 0.9965) {
+      float h2 = hash21(key + 17.7), h3 = hash21(key + 91.3);
+      float rad = mix(0.24, 0.5, h2);                                  // size
+      float core = smoothstep(rad, 0.0, length(fract(q) - 0.5));        // soft round falloff
+      // Whole number of twinkle cycles per loop so the loop closes cleanly.
+      float tw = 0.82 + 0.18 * sin(6.28318 * (1.0 + floor(h3 * 3.0)) * uPhase + h * 400.0);
+      vec3 tint = mix(vec3(0.75, 0.88, 1.0), vec3(1.0, 0.9, 0.72), h3);  // blue-white .. warm
+      col += tint * core * (0.55 + 0.6 * h2) * tw;
+    }
+  }
+  col = mix(col, disk.rgb, disk.a);
+
+  // Slight vignette.
+  float vig = 1.0 - 0.35 * dot(uv * 0.5, uv * 0.5);
+  outColor = vec4(col * vig, 1.0);
+}`;
+
+(function main() {
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl2', {
+    antialias: false, alpha: false, depth: false, stencil: false,
+    powerPreference: 'low-power', preserveDrawingBuffer: false
+  });
+  if (!gl) { document.body.style.background = '#000'; return; }
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  const U = n => gl.getUniformLocation(prog, n);
+  const u = { res: U('uRes'), time: U('uTime'), phase: U('uPhase'), spin: U('uSpin'),
+              pos: U('uPos'), right: U('uRight'), up: U('uUp'), fwd: U('uFwd'), tan: U('uTanHalf') };
+
+  // ---- fixed camera (computed once, not per frame) ----
+  const rad = x => x * Math.PI / 180;
+  const el = rad(CONFIG.elevationDeg), az = rad(CONFIG.azimuthDeg), D = CONFIG.distance;
+  const pos = [D * Math.cos(el) * Math.sin(az), D * Math.sin(el), D * Math.cos(el) * Math.cos(az)];
+  const norm = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+  const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const add = (a, b, k) => a.map((x, i) => x + b[i] * k);
+  // Look at the origin, nudged by the look offsets so the hole can sit off-centre.
+  let fwd = norm(pos.map(x => -x));
+  let right = norm(cross(fwd, [0, 1, 0]));
+  let up = cross(right, fwd);
+  fwd = norm(add(add(fwd, right, -CONFIG.lookOffsetX * 0.4), up, -CONFIG.lookOffsetY * 0.4));
+  right = norm(cross(fwd, [0, 1, 0])); up = cross(right, fwd);
+  // Roll the picture.
+  const cr = Math.cos(rad(CONFIG.rollDeg)), sr = Math.sin(rad(CONFIG.rollDeg));
+  const rRight = add(right.map(x => x * cr), up, sr), rUp = add(up.map(x => x * cr), right, -sr);
+
+  gl.uniform3fv(u.pos, pos); gl.uniform3fv(u.right, rRight);
+  gl.uniform3fv(u.up, rUp);  gl.uniform3fv(u.fwd, fwd);
+  gl.uniform1f(u.tan, Math.tan(rad(CONFIG.fovDeg) / 2));
+  gl.uniform1f(u.spin, CONFIG.spin);
+
+  function resize() {
+    // No devicePixelRatio scaling on purpose. Fewer pixels means less GPU work.
+    let w = Math.min(Math.round(innerWidth * CONFIG.renderScale), CONFIG.maxWidth);
+    let h = Math.round(w * innerHeight / innerWidth);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.uniform2f(u.res, w, h);
+  }
+  addEventListener('resize', () => { resize(); draw(performance.now()); });
+  resize();
+
+  function draw(ms) {
+    const T = CONFIG.loopSeconds;
+    const t = (ms / 1000) % T;
+    gl.uniform1f(u.time, t);
+    gl.uniform1f(u.phase, t / T);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---- frame pacing: capped fps, idle when hidden or when reduced motion is set ----
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const step = 1000 / CONFIG.fps;
+  let last = 0, raf = 0;
+  function frame(ms) {
+    raf = requestAnimationFrame(frame);
+    if (ms - last < step - 1) return;           // skip frames above the cap
+    last = ms;
+    draw(ms);
+  }
+  function start() { if (!raf && !reduced) raf = requestAnimationFrame(frame); }
+  function stop()  { cancelAnimationFrame(raf); raf = 0; }
+  document.addEventListener('visibilitychange', () => document.hidden ? stop() : start());
+  draw(performance.now() % 1000 + 8000);        // first frame (the only one if reduced motion is set)
+  start();
+})();
+</script>
+</body>
+</html>
