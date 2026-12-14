@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Black hole background (HD)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* One full-window canvas on a black page. */
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* ===========================================================================
+   Looping black hole background, HD version.
+
+   How it stays light at full resolution: the camera is fixed, so where every pixel's ray lands
+   (on the disk, or out in the sky) never changes. That is worked out ONCE, in a ray-marching
+   pass, and stored in two textures. It only runs again if the window is resized. Every frame after
+   that is a cheap pass that looks the stored hit points up and paints the moving disk and the
+   twinkling stars. The expensive physics is not repeated per frame.
+
+   Needs WebGL2 with float render targets (any desktop GPU from the last ten years).
+   Change the CONFIG block to adjust the angle, speed and cost.
+   =========================================================================== */
+const CONFIG = {
+  // --- camera (fixed). Units: the black hole's radius = 1. ---
+  elevationDeg: 11,     // how far above the disk plane the camera sits (0 = edge-on, 90 = top-down)
+  azimuthDeg:   0,      // spin the view around the hole
+  distance:     18,     // camera distance (bigger = hole looks smaller)
+  fovDeg:       50,
+  rollDeg:      -8,     // tilt of the whole picture
+  lookOffsetX:  0.0,    // shift the hole left/right in frame (-1..1)
+  lookOffsetY:  0.0,    // shift up/down
+
+  // --- motion ---
+  loopSeconds:  120,    // the motion repeats exactly every N seconds
+  spin:         4,      // inner edge revolutions per loop. Outer rings turn fewer times.
+
+  // --- cost ---
+  fps:          24,     // frame-rate cap. The motion is slow, so 24 looks the same as 30 and is lighter
+  renderScale:  1,      // internal resolution vs the window (1 = native, 0.75 = about half the pixels)
+  maxWidth:     2560    // never render wider than this many pixels (memory and work grow with it)
+};
+
+const VERT = `#version 300 es
+// Full-screen triangle from gl_VertexID, so no vertex buffers are needed.
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// Shared constants and the small noise helpers, pasted into both shaders.
+const COMMON = `
+precision highp float;   // the hash noise needs this (mediump gives blocky artifacts)
+const float RS = 0.7;                 // black-hole radius. Capture radius is 2.598*RS = 1.82, inside the disk inner edge R1
+const float R1 = 2.2, R2 = 5.2;       // disk inner/outer radius
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+// Smooth value noise. A raw hash aliases badly at high frequency.
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1, 0)), f.x),
+             mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), f.x), f.y);
+}
+`;
+
+/* ---------------------------------------------------------------------------
+   Pass 1 (once): for every pixel, march the ray through the Schwarzschild field and record
+     A = (x1, z1, x2, z2)  the first two places the ray crosses the disk plane inside the disk
+     B = (direction x, y, z, closest approach)  where it ends up in the sky; closest approach is -1
+                           if the ray fell into the hole
+   The bend is a = -1.5 rs h^2 p / r^5 (photon orbit equation in Cartesian form, h = angular
+   momentum per unit energy), so the disk, the arc over the hole and the thin ring below it
+   all come out of the physics. Only the path inside a bounding sphere is marched.
+   --------------------------------------------------------------------------- */
+const GEO = `#version 300 es
+${COMMON}
+uniform vec2  uRes;
+uniform vec3  uPos, uRight, uUp, uFwd;
+uniform float uTanHalf;
+layout(location = 0) out vec4 oA;
+layout(location = 1) out vec4 oB;
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
+  vec3 d = normalize(uv.x * uTanHalf * uRight + uv.y * uTanHalf * uUp + uFwd);
+  vec3 o = uPos;                                   // hole at the origin
+
+  const float RB = 14.0;                           // bounding sphere
+  vec3 p = o, v = d;
+  float tb = -dot(o, d);
+  float bimp = length(o + d * tb);
+  vec2 h1 = vec2(0.0), h2 = vec2(0.0);             // disk hits as (x, z); (0,0) means none
+  int nh = 0;
+  bool captured = false;
+  float minr = 1e3;
+  if (tb > 0.0 && bimp < RB) {
+    p = o + d * (tb - sqrt(RB * RB - bimp * bimp));   // enter the bounding sphere
+    vec3 L = cross(p, v);
+    float h2m = dot(L, L);
+    for (int i = 0; i < 120; i++) {
+      float r = length(p);
+      minr = min(minr, r);
+      if (r < RS) { captured = true; break; }
+      if (r > RB + 0.5 && dot(p, v) > 0.0) break;
+      // Smaller steps near the hole where the path bends hard, bigger ones far away.
+      float dt = min(0.18 * max(r - 0.5 * RS, 0.1), r < 9.0 ? 0.5 : 1.5);
+      vec3 a = -1.5 * RS * h2m * p / (r * r * r * r * r);
+      v = normalize(v + a * dt);
+      vec3 pn = p + v * dt;
+      if (p.y * pn.y < 0.0) {                      // crossed the disk plane
+        float s = p.y / (p.y - pn.y);
+        vec3 hp = mix(p, pn, s);
+        float rr = length(hp.xz);
+        if (rr >= R1 && rr <= R2) {
+          if (nh == 0) h1 = hp.xz; else h2 = hp.xz;
+          nh++;
+          if (nh == 2) { p = pn; break; }          // a third image is too faint to matter
+        }
+      }
+      p = pn;
+    }
+  }
+  oA = vec4(h1, h2);
+  oB = vec4(v, captured ? -1.0 : minr);
+}`;
+
+/* ---------------------------------------------------------------------------
+   Pass 2 (every frame): paint the disk and the sky from the stored hits.
+   --------------------------------------------------------------------------- */
+const FRAG = `#version 300 es
+${COMMON}
+uniform vec2  uRes;
+uniform float uPhase;     // 0..1 position inside the loop
+uniform float uSpin;
+uniform sampler2D uA;
+uniform sampler2D uB;
+out vec4 outColor;
+
+// Orbiting gas. The disk is split into many thin rings and each ring turns as a rigid body by a
+// whole number of revolutions per loop (inner rings more, outer rings fewer). Smooth differential
+// rotation would shear the pattern into smears over time, and a rigid ring does not. The loop also
+// closes exactly, and the noise wraps around each ring so there is no seam.
+// Each ring gets its own brightness and long bright and dark arcs, which gives the fine concentric
+// streaking of the NASA render. A few small bright sparkles ride on top.
+const float NRING = 96.0;
+vec2 ringStreak(float ang, float ring) {
+  float rn = max((ring + 0.5) / NRING, 0.44);
+  float n  = max(1.0, floor(uSpin * pow(0.44 / rn, 1.5) + 0.5));   // whole revolutions per loop
+  // Sign chosen so the gas comes toward the viewer on the left side (matches the NASA picture).
+  float u  = fract((ang + 6.28318 * n * uPhase) / 6.28318);
+
+  float base = hash21(vec2(ring, 3.7));
+  base *= base;                                    // a few bright rings, many dim ones
+
+  float M  = 5.0 + floor(hash21(vec2(ring, 9.1)) * 7.0);          // 5..11 long arcs per ring
+  float x  = u * M, i0 = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  float arc = mix(hash21(vec2(mod(i0, M), ring + 50.0)), hash21(vec2(mod(i0 + 1.0, M), ring + 50.0)), f);
+
+  float M2 = floor(40.0 + 90.0 * rn);                              // small sparkles
+  float x2 = u * M2, j0 = floor(x2), f2 = fract(x2);
+  f2 = f2 * f2 * (3.0 - 2.0 * f2);
+  float g  = mix(hash21(vec2(mod(j0, M2), ring)), hash21(vec2(mod(j0 + 1.0, M2), ring)), f2);
+
+  float streak = clamp(0.25 + 0.75 * base + 0.7 * arc * arc - 0.2, 0.0, 1.3);
+  return vec2(streak, smoothstep(0.82, 1.0, g));
+}
+// Blend the two nearest rings so the streaks fade smoothly across the radius.
+vec2 grains(float ang, float r) {
+  float rb = r * NRING - 0.5;
+  float r0 = floor(rb);
+  float t  = smoothstep(0.0, 1.0, fract(rb));
+  return mix(ringStreak(ang, r0), ringStreak(ang, r0 + 1.0), t);
+}
+
+// Disk colour at a hit point h = (x, z). Palette follows the NASA render: near-white orange at the
+// inner edge, orange in the middle, deep red at the outer edge that fades into a soft haze.
+vec4 diskShade(vec2 h) {
+  float rr = length(h);
+  float edge = smoothstep(R1, R1 + 0.06, rr) * (1.0 - smoothstep(R2 - 1.1, R2, rr));
+  if (edge <= 0.0) return vec4(0.0);
+  float r = rr / R2;
+  float ang = atan(h.y, h.x);
+  vec2 g = grains(ang, r);
+
+  // Doppler beaming: the side moving toward us is brighter.
+  float beam = 1.0 + 0.65 * (-h.x / rr);
+  float inten = (0.25 + 1.5 * g.x + 0.8 * g.y) * beam * (2.1 - 1.3 * r);
+
+  vec3 hot  = vec3(1.0, 0.78, 0.42);
+  vec3 mid  = vec3(1.0, 0.36, 0.06);
+  vec3 cold = vec3(0.42, 0.03, 0.005);
+  vec3 base = mix(mix(hot, mid, smoothstep(0.42, 0.62, r)), cold, smoothstep(0.55, 1.0, r));
+  vec3 col = base * inten;
+  col = 1.0 - exp(-col * 1.5);                    // soft shoulder: bright parts glow instead of clipping
+  return vec4(col, clamp(1.0 - 0.45 * r + 0.2 * g.x, 0.0, 1.0) * edge);
+}
+
+// One layer of stars on a 3D cell grid (a lat/long grid streaks near the poles). Each star has its
+// own size, brightness and tint, and twinkles a little. Whole twinkle cycles per loop keep the loop closed.
+vec3 starLayer(vec3 dir, float scale, float thresh, float size, float bright, float spike) {
+  vec3 q = dir * scale;
+  vec3 sc = floor(q);
+  vec2 key = sc.xy + sc.z * 7.31 + scale;
+  float h = hash21(key);
+  if (h <= thresh) return vec3(0.0);
+  float h2 = hash21(key + 17.7), h3 = hash21(key + 91.3);
+  float rad = size * mix(0.5, 1.0, h2);
+  float dist = length(fract(q) - 0.5);
+  float core = smoothstep(rad, 0.0, dist);
+  // The rare brightest stars get a soft glow around the core.
+  float big = step(0.75, h2) * step(0.5, h3);
+  core += big * 0.35 / (1.0 + dist * dist * 90.0) * smoothstep(0.5, 0.2, dist);
+  // HD only: the brightest stars also get a faint four-point diffraction cross, like a real photo.
+  vec2 o = abs(fract(q).xy - 0.5);
+  core += big * spike * (exp(-o.x * 90.0 - o.y * 14.0) + exp(-o.y * 90.0 - o.x * 14.0));
+  float tw = 0.78 + 0.22 * sin(6.28318 * (1.0 + floor(h3 * 4.0)) * uPhase + h * 400.0);
+  vec3 tint = mix(vec3(0.7, 0.85, 1.0), vec3(1.0, 0.88, 0.7), h3);   // blue-white .. warm
+  return tint * core * (0.5 + 0.7 * h2) * bright * tw;
+}
+
+void main() {
+  ivec2 px = ivec2(gl_FragCoord.xy);
+  vec4 A = texelFetch(uA, px, 0);
+  vec4 B = texelFetch(uB, px, 0);
+  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
+
+  // Disk images, front to back: the first crossing, then the dimmer second one under the hole.
+  vec4 c1 = diskShade(A.xy);
+  vec4 c2 = diskShade(A.zw);
+  vec3 acc = c1.a * c1.rgb;
+  float T = 1.0 - c1.a;
+  acc += T * c2.a * c2.rgb * 0.6;
+  T *= 1.0 - c2.a;
+
+  vec3 bg = vec3(0.0);
+  bool captured = B.w < 0.0;
+  if (!captured && T > 0.02) {
+    vec3 v = B.xyz;
+    float x = B.w - 2.598 * RS;                    // how far above the photon-capture edge the ray passed
+    // Thin bright photon ring right at the shadow edge, then a broad faint warm halo.
+    bg += vec3(1.0, 0.72, 0.4) * 0.9 * exp(-x * 28.0) * step(B.w, 100.0);
+    bg += vec3(1.0, 0.45, 0.15) * 0.22 * exp(-x * 1.6) * step(B.w, 100.0);
+    // Faint colour clouds, very low contrast, just enough to take the flat black off the sky.
+    float neb = vnoise(v.xz * 3.0 + 7.0) * vnoise(v.xy * 4.5 + 3.0);
+    bg += (vec3(0.30, 0.12, 0.42) * neb + vec3(0.06, 0.20, 0.40) * neb * neb) * 0.16;
+    // Three star layers: a dense dim field, the main stars, and a few bigger bright ones.
+    bg += starLayer(v, 520.0, 0.990, 0.30, 0.55, 0.0);
+    bg += starLayer(v, 240.0, 0.993, 0.50, 1.00, 0.25);
+    bg += starLayer(v, 110.0, 0.997, 0.50, 1.35, 0.45);
+  }
+  vec3 col = acc + T * bg;
+
+  // Slight vignette.
+  float vig = 1.0 - 0.35 * dot(uv * 0.5, uv * 0.5);
+  outColor = vec4(col * vig, 1.0);
+}`;
+
+(function main() {
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl2', {
+    antialias: false, alpha: false, depth: false, stencil: false,
+    powerPreference: 'low-power', preserveDrawingBuffer: false
+  });
+  if (!gl || !gl.getExtension('EXT_color_buffer_float')) {
+    // No WebGL2 float targets: show black rather than a broken picture. Use black_hole_bg.html instead.
+    document.body.style.background = '#000';
+    console.error('black_hole_bg_hd needs WebGL2 with EXT_color_buffer_float. Use black_hole_bg.html.');
+    return;
+  }
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  function program(frag) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, VERT));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, frag));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+  const geoProg = program(GEO), drawProg = program(FRAG);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  const G = n => gl.getUniformLocation(geoProg, n);
+  const D = n => gl.getUniformLocation(drawProg, n);
+  const g = { res: G('uRes'), pos: G('uPos'), right: G('uRight'), up: G('uUp'), fwd: G('uFwd'), tan: G('uTanHalf') };
+  const d = { res: D('uRes'), phase: D('uPhase'), spin: D('uSpin'), A: D('uA'), B: D('uB') };
+
+  // ---- fixed camera (computed once, not per frame) ----
+  const rad = x => x * Math.PI / 180;
+  const el = rad(CONFIG.elevationDeg), az = rad(CONFIG.azimuthDeg), Dist = CONFIG.distance;
+  const pos = [Dist * Math.cos(el) * Math.sin(az), Dist * Math.sin(el), Dist * Math.cos(el) * Math.cos(az)];
+  const norm = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+  const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const add = (a, b, k) => a.map((x, i) => x + b[i] * k);
+  // Look at the origin, nudged by the look offsets so the hole can sit off-centre.
+  let fwd = norm(pos.map(x => -x));
+  let right = norm(cross(fwd, [0, 1, 0]));
+  let up = cross(right, fwd);
+  fwd = norm(add(add(fwd, right, -CONFIG.lookOffsetX * 0.4), up, -CONFIG.lookOffsetY * 0.4));
+  right = norm(cross(fwd, [0, 1, 0])); up = cross(right, fwd);
+  // Roll the picture.
+  const cr = Math.cos(rad(CONFIG.rollDeg)), sr = Math.sin(rad(CONFIG.rollDeg));
+  const rRight = add(right.map(x => x * cr), up, sr), rUp = add(up.map(x => x * cr), right, -sr);
+
+  // ---- the two stored-hit textures and the framebuffer that fills them ----
+  // A is full 32-bit float: hit positions need the precision, or thin rings turn blotchy.
+  // B is 32-bit too: with 16-bit sky directions the lensed stars near the hole broke into dashes.
+  let texA = null, texB = null, fbo = null;
+  function makeTex(unit, internal, w, h) {
+    const t = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, internal, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return t;
+  }
+
+  function resize() {
+    // No devicePixelRatio scaling on purpose. Fewer pixels means less GPU work.
+    let w = Math.min(Math.round(innerWidth * CONFIG.renderScale), CONFIG.maxWidth);
+    let h = Math.round(w * innerHeight / innerWidth);
+    canvas.width = w; canvas.height = h;
+
+    if (texA) gl.deleteTexture(texA);
+    if (texB) gl.deleteTexture(texB);
+    if (fbo) gl.deleteFramebuffer(fbo);
+    texA = makeTex(0, gl.RGBA32F, w, h);
+    texB = makeTex(1, gl.RGBA32F, w, h);
+    fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texA, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, texB, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+
+    // Pass 1: the ray-marching pass. Runs here and nowhere else.
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(geoProg);
+    gl.uniform2f(g.res, w, h);
+    gl.uniform3fv(g.pos, pos); gl.uniform3fv(g.right, rRight);
+    gl.uniform3fv(g.up, rUp);  gl.uniform3fv(g.fwd, fwd);
+    gl.uniform1f(g.tan, Math.tan(rad(CONFIG.fovDeg) / 2));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Back to the screen for the per-frame pass.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(drawProg);
+    gl.uniform2f(d.res, w, h);
+    gl.uniform1f(d.spin, CONFIG.spin);
+    gl.uniform1i(d.A, 0); gl.uniform1i(d.B, 1);
+  }
+  addEventListener('resize', () => { resize(); draw(performance.now()); });
+  resize();
+
+  function draw(ms) {
+    const T = CONFIG.loopSeconds;
+    const t = (ms / 1000) % T;
+    gl.uniform1f(d.phase, t / T);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // ---- frame pacing: capped fps, idle when hidden or when reduced motion is set ----
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const step = 1000 / CONFIG.fps;
+  let last = 0, raf = 0;
+  function frame(ms) {
+    raf = requestAnimationFrame(frame);
+    if (ms - last < step - 1) return;           // skip frames above the cap
+    last = ms;
+    draw(ms);
+  }
+  function start() { if (!raf && !reduced) raf = requestAnimationFrame(frame); }
+  function stop()  { cancelAnimationFrame(raf); raf = 0; }
+  document.addEventListener('visibilitychange', () => document.hidden ? stop() : start());
+  draw(performance.now() % 1000 + 8000);        // first frame (the only one if reduced motion is set)
+  start();
+})();
+</script>
+</body>
+</html>

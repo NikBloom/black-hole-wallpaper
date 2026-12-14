@@ -5,16 +5,26 @@
 An animated black hole that loops, for use as a desktop wallpaper or a web page background.
 It is a single HTML file with no dependencies and it makes no network requests.
 
-It uses one WebGL2 shader with no ray-marching loop, so it is cheap to run. It is capped at
-30 fps, renders at 75% of the window size and stops drawing when hidden. The lensing is an
-approximation and not a physics simulation.
+There are two versions:
+
+- `black_hole_bg.html`: the standard one. One WebGL2 shader that bends each ray through the
+  hole's gravity field, capped at 30 fps, rendered at 75% of the window size.
+- `black_hole_bg_hd.html`: the optional high resolution one. The camera is fixed, so the ray
+  tracing is done once and stored in textures. Each frame after that only paints the moving disk
+  and the stars, so it can run at native resolution (up to 2560 wide) at 24 fps. It has finer
+  streaks in the disk, brighter beaming on one side, a thin photon ring and nicer stars.
+  It needs WebGL2 float render targets, which any recent desktop GPU has.
+
+Both stop drawing when hidden. The lensing is a simple approximation, not a full simulation.
+
+![Preview of the HD version](assets/preview_hd.jpg)
 
 ## Use it with Lively Wallpaper (Windows)
 
-The quickest way: download `black_hole_wallpaper.zip` from the [latest release](https://github.com/NikBloom/black-hole-wallpaper/releases/latest) and drag it into the Lively window. Or do it by hand:
+The quickest way: download `black_hole_wallpaper.zip` (or `black_hole_wallpaper_hd.zip` for the HD version) from the [latest release](https://github.com/NikBloom/black-hole-wallpaper/releases/latest) and drag it into the Lively window. Or do it by hand:
 
 1. Install [Lively Wallpaper](https://www.rocksdanister.com/lively/). It is free and open source.
-2. Download `black_hole_bg.html`.
+2. Download `black_hole_bg.html` (or `black_hole_bg_hd.html`).
 3. In Lively, click **+**, choose **Choose a file**, pick the HTML file and confirm.
 4. Open the **...** menu on the new tile and choose **Set as Wallpaper**.
 
