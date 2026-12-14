@@ -9,6 +9,8 @@ approximation and not a physics simulation.
 
 ## Use it with Lively Wallpaper (Windows)
 
+The quickest way: download `black_hole_wallpaper.zip` from the [latest release](https://github.com/NikBloom/black-hole-wallpaper/releases/latest) and drag it into the Lively window. Or do it by hand:
+
 1. Install [Lively Wallpaper](https://www.rocksdanister.com/lively/). It is free and open source.
 2. Download `black_hole_bg.html`.
 3. In Lively, click **+**, choose **Choose a file**, pick the HTML file and confirm.
