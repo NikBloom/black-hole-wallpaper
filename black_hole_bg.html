@@ -130,6 +130,10 @@ void main() {
   // One bend of the ray at closest approach (deflection about 2 rs / b). Cheap stand-in for lensing.
   vec3 inward = -pc / max(b, 1e-3);
   float defl = clamp(2.0 * RS / max(b, 1e-3), 0.0, 2.2);
+  // Fade the bend out toward the outer disk edge. With the full bend the far rim came out lumpy and
+  // met the near rim at a kink; without it the outer outline is a clean ellipse, while the inner
+  // part keeps the lensed arc over the hole.
+  defl *= 1.0 / (1.0 + pow(b / 3.2, 4.0));
   vec3 d2 = (t0 > 0.0) ? normalize(d + inward * defl) : d;
 
   // Near-side disk (straight ray, before closest approach).
