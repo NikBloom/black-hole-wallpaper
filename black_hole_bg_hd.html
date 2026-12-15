@@ -40,7 +40,7 @@ const CONFIG = {
   spin:         4,      // inner edge revolutions per loop. Outer rings turn fewer times.
 
   // --- cost ---
-  fps:          20,     // frame-rate cap. The motion is slow, so this looks the same as 30 and is lighter. (On a 60 Hz screen only 60, 30, 20, 15... are reachable; 15 saves about another quarter of the GPU work.)
+  fps:          15,     // frame-rate cap. The motion is slow, so 15 still looks smooth and costs the least. (On a 60 Hz screen only 60, 30, 20, 15, 12... are reachable; use 20 for slightly smoother ring motion.)
   renderScale:  1,      // internal resolution vs the window (1 = native, 0.75 = about half the pixels)
   maxWidth:     2560    // never render wider than this many pixels (memory and work grow with it)
 };
