@@ -13,7 +13,7 @@ There are two versions:
   tracing is done once and stored in textures. Each frame after that only paints the moving disk
   and the stars, so it can run at native resolution (up to 2560 wide) at 24 fps. It has finer
   streaks in the disk, brighter beaming on one side, a thin photon ring and nicer stars.
-  It needs WebGL2 float render targets, which any recent desktop GPU has.
+  It stores the traced result as packed 16-bit integers, about 16 bytes a pixel, and needs only WebGL2.
 
 Both stop drawing when hidden. The lensing is a simple approximation, not a full simulation.
 
