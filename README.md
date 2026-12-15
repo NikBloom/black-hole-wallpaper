@@ -8,12 +8,13 @@ It is a single HTML file with no dependencies and it makes no network requests.
 There are two versions:
 
 - `black_hole_bg.html`: the standard one. One WebGL2 shader that bends each ray through the
-  hole's gravity field, capped at 30 fps, rendered at 75% of the window size.
+  hole's gravity field every frame, capped at 30 fps, rendered at 75% of the window size. It keeps
+  no extra textures, so it uses the least memory.
 - `black_hole_bg_hd.html`: the optional high resolution one. The camera is fixed, so the ray
   tracing is done once and stored in textures. Each frame after that only paints the moving disk
-  and the stars, so it can run at native resolution (up to 2560 wide) at 24 fps. It has finer
+  and the stars, so it can run at native resolution (up to 2560 wide) at 20 fps. It has finer
   streaks in the disk, brighter beaming on one side, a thin photon ring and nicer stars.
-  It stores the traced result as packed 16-bit integers, about 16 bytes a pixel, and needs only WebGL2.
+  It stores the traced result and the finished starry sky in packed textures, 12 bytes a pixel, and needs only WebGL2.
 
 Both stop drawing when hidden. The lensing is a simple approximation, not a full simulation.
 

@@ -18,11 +18,11 @@
 
    How it stays light at full resolution: the camera is fixed, so where every pixel's ray lands
    (on the disk, or out in the sky) never changes. That is worked out ONCE, in a ray-marching
-   pass, and stored in two textures. It only runs again if the window is resized. Every frame after
+   pass, together with the whole starry sky, and stored in two textures. It only runs again if the window is resized. Every frame after
    that is a cheap pass that looks the stored hit points up and paints the moving disk and the
    twinkling stars. The expensive physics is not repeated per frame.
 
-   Needs WebGL2 only. Memory: two 16-bit integer textures, 16 bytes a pixel in total.
+   Needs WebGL2 only. Memory: 12 bytes a pixel in total.
    Change the CONFIG block to adjust the angle, speed and cost.
    =========================================================================== */
 const CONFIG = {
@@ -40,7 +40,7 @@ const CONFIG = {
   spin:         4,      // inner edge revolutions per loop. Outer rings turn fewer times.
 
   // --- cost ---
-  fps:          24,     // frame-rate cap. The motion is slow, so 24 looks the same as 30 and is lighter
+  fps:          20,     // frame-rate cap. The motion is slow, so this looks the same as 30 and is lighter. (On a 60 Hz screen only 60, 30, 20, 15... are reachable; 15 saves about another quarter of the GPU work.)
   renderScale:  1,      // internal resolution vs the window (1 = native, 0.75 = about half the pixels)
   maxWidth:     2560    // never render wider than this many pixels (memory and work grow with it)
 };
@@ -75,8 +75,8 @@ float vnoise(vec2 p) {
 /* ---------------------------------------------------------------------------
    Pass 1 (once): for every pixel, march the ray through the Schwarzschild field and record
      A = (x1, z1, x2, z2)  the first two places the ray crosses the disk plane inside the disk
-     B = (direction x, y, z, closest approach)  where it ends up in the sky; closest approach is -1
-                           if the ray fell into the hole
+     B = the finished sky colour for rays that escape (stars, clouds, photon ring, halo), plus a small
+         twinkle code for the stars; black for rays that fall into the hole
    The bend is a = -1.5 rs h^2 p / r^5 (photon orbit equation in Cartesian form, h = angular
    momentum per unit energy), so the disk, the arc over the hole and the thin ring below it
    all come out of the physics. Only the path inside a bounding sphere is marched.
@@ -87,18 +87,41 @@ uniform vec2  uRes;
 uniform vec3  uPos, uRight, uUp, uFwd;
 uniform float uTanHalf;
 layout(location = 0) out uvec4 oA;
-layout(location = 1) out uvec4 oB;
+layout(location = 1) out vec4 oB;     // finished sky colour (sqrt-encoded) + twinkle code
 
-// Everything is stored as 16-bit integers (8 bytes a pixel per texture) instead of 32-bit floats.
-// That halves the memory and loses nothing visible: a disk hit is kept as radius and angle, each in
-// 65535 steps (finer than a pixel on the disk), and the sky direction as an octahedral pair.
-vec2 octEnc(vec3 n) {
-  n /= (abs(n.x) + abs(n.y) + abs(n.z));
-  vec2 e = n.xy;
-  if (n.z < 0.0) e = (1.0 - abs(e.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);
-  return e * 0.5 + 0.5;
-}
+// Disk hits are stored as 16-bit integers (8 bytes a pixel) instead of 32-bit floats. That halves the
+// memory and loses nothing visible: a hit is kept as radius and angle, each in 65535 steps (finer than
+// a pixel on the disk).
 uint q16(float x) { return uint(clamp(x, 0.0, 1.0) * 65534.0 + 0.5); }
+
+// One layer of stars on a 3D cell grid (a lat/long grid streaks near the poles). Each star has its
+// own size, brightness and tint. Returns the colour at its AVERAGE twinkle brightness plus a code for
+// its twinkle (cycles per loop and phase) in .a, so the per-frame pass only multiplies by a sine.
+// Whole twinkle cycles per loop keep the loop closed.
+vec4 starLayer(vec3 dir, float scale, float thresh, float size, float bright, float spike) {
+  vec3 q = dir * scale;
+  vec3 sc = floor(q);
+  vec2 key = sc.xy + sc.z * 7.31 + scale;
+  float h = hash21(key);
+  if (h <= thresh) return vec4(0.0);
+  float h2 = hash21(key + 17.7), h3 = hash21(key + 91.3);
+  float rad = size * mix(0.5, 1.0, h2);
+  float dist = length(fract(q) - 0.5);
+  float core = smoothstep(rad, 0.0, dist);
+  // The rare brightest stars get a soft glow around the core.
+  float big = step(0.75, h2) * step(0.5, h3);
+  core += big * 0.35 / (1.0 + dist * dist * 90.0) * smoothstep(0.5, 0.2, dist);
+  // HD only: the brightest stars also get a faint four-point diffraction cross, like a real photo.
+  vec2 o = abs(fract(q).xy - 0.5);
+  core += big * spike * (exp(-o.x * 90.0 - o.y * 14.0) + exp(-o.y * 90.0 - o.x * 14.0));
+  vec3 tint = mix(vec3(0.7, 0.85, 1.0), vec3(1.0, 0.88, 0.7), h3);   // blue-white .. warm
+  vec3 col = tint * core * (0.5 + 0.7 * h2) * bright * 0.78;          // 0.78 = mean of the twinkle
+  // Twinkle code: 2 bits of cycle count (1..4 per loop) and 6 bits of phase (1..62).
+  float cycles = floor(h3 * 4.0);
+  float phase  = 1.0 + floor(fract(h * 400.0 / 6.28318) * 62.0);
+  float code   = core > 0.02 ? cycles * 64.0 + phase : 0.0;
+  return vec4(col, code);
+}
 
 void main() {
   vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
@@ -145,9 +168,30 @@ void main() {
   uint r1 = h1.x > 0.0 ? 1u + q16((h1.x - R1) / (R2 - R1)) : 0u;
   uint r2 = h2.x > 0.0 ? 1u + q16((h2.x - R1) / (R2 - R1)) : 0u;
   oA = uvec4(min(r1, 65535u), q16(h1.y), min(r2, 65535u), q16(h2.y));
-  // Closest approach above the capture edge, clamped to 0..8; 65535 marks a ray that fell in.
-  vec2 oe = octEnc(v);
-  oB = uvec4(q16(oe.x), q16(oe.y), captured ? 65535u : q16((minr - 2.598 * RS) / 8.0), 0u);
+  // Bake the whole sky once: nothing in it moves except the star twinkle, which is a code in alpha.
+  // A ray that fell into the hole sees nothing.
+  vec3 sky = vec3(0.0);
+  float code = 0.0;
+  if (!captured) {
+    float x = minr - 2.598 * RS;                   // how far above the photon-capture edge the ray passed
+    // Thin bright photon ring right at the shadow edge, then a broad faint warm halo.
+    sky += vec3(1.0, 0.72, 0.4) * 0.9 * exp(-x * 28.0);
+    sky += vec3(1.0, 0.45, 0.15) * 0.22 * exp(-x * 1.6);
+    // Faint colour clouds, very low contrast, just enough to take the flat black off the sky.
+    float neb = vnoise(v.xz * 3.0 + 7.0) * vnoise(v.xy * 4.5 + 3.0);
+    sky += (vec3(0.30, 0.12, 0.42) * neb + vec3(0.06, 0.20, 0.40) * neb * neb) * 0.16;
+    // Three star layers: a dense dim field, the main stars, and a few bigger bright ones.
+    vec4 s1 = starLayer(v, 520.0, 0.990, 0.30, 0.55, 0.0);
+    vec4 s2 = starLayer(v, 240.0, 0.993, 0.50, 1.00, 0.25);
+    vec4 s3 = starLayer(v, 110.0, 0.997, 0.50, 1.35, 0.45);
+    sky += s1.rgb + s2.rgb + s3.rgb;
+    // The twinkle code of the brightest star in this pixel.
+    float l1 = dot(s1.rgb, vec3(1.0)), l2 = dot(s2.rgb, vec3(1.0)), l3 = dot(s3.rgb, vec3(1.0));
+    code = l3 >= l2 && l3 >= l1 ? s3.a : (l2 >= l1 ? s2.a : s1.a);
+  }
+  // 8-bit storage: sqrt keeps the dark clouds smooth and a little noise hides any remaining steps.
+  vec3 enc = sqrt(clamp(sky / 2.5, 0.0, 1.0)) + (hash21(gl_FragCoord.xy) - 0.5) / 255.0;
+  oB = vec4(enc, code / 255.0);
 }`;
 
 /* ---------------------------------------------------------------------------
@@ -160,7 +204,7 @@ uniform float uPhase;     // 0..1 position inside the loop
 uniform float uSpin;
 precision highp usampler2D;
 uniform usampler2D uA;
-uniform usampler2D uB;
+uniform sampler2D uB;
 out vec4 outColor;
 
 // Orbiting gas. The disk is split into many thin rings and each ring turns as a rigid body by a
@@ -221,33 +265,9 @@ vec4 diskShade(float rr, float ang) {
   return vec4(col, clamp(1.0 - 0.45 * r + 0.2 * g.x, 0.0, 1.0) * edge);
 }
 
-// One layer of stars on a 3D cell grid (a lat/long grid streaks near the poles). Each star has its
-// own size, brightness and tint, and twinkles a little. Whole twinkle cycles per loop keep the loop closed.
-vec3 starLayer(vec3 dir, float scale, float thresh, float size, float bright, float spike) {
-  vec3 q = dir * scale;
-  vec3 sc = floor(q);
-  vec2 key = sc.xy + sc.z * 7.31 + scale;
-  float h = hash21(key);
-  if (h <= thresh) return vec3(0.0);
-  float h2 = hash21(key + 17.7), h3 = hash21(key + 91.3);
-  float rad = size * mix(0.5, 1.0, h2);
-  float dist = length(fract(q) - 0.5);
-  float core = smoothstep(rad, 0.0, dist);
-  // The rare brightest stars get a soft glow around the core.
-  float big = step(0.75, h2) * step(0.5, h3);
-  core += big * 0.35 / (1.0 + dist * dist * 90.0) * smoothstep(0.5, 0.2, dist);
-  // HD only: the brightest stars also get a faint four-point diffraction cross, like a real photo.
-  vec2 o = abs(fract(q).xy - 0.5);
-  core += big * spike * (exp(-o.x * 90.0 - o.y * 14.0) + exp(-o.y * 90.0 - o.x * 14.0));
-  float tw = 0.78 + 0.22 * sin(6.28318 * (1.0 + floor(h3 * 4.0)) * uPhase + h * 400.0);
-  vec3 tint = mix(vec3(0.7, 0.85, 1.0), vec3(1.0, 0.88, 0.7), h3);   // blue-white .. warm
-  return tint * core * (0.5 + 0.7 * h2) * bright * tw;
-}
-
 void main() {
   ivec2 px = ivec2(gl_FragCoord.xy);
   uvec4 A = texelFetch(uA, px, 0);
-  uvec4 B = texelFetch(uB, px, 0);
   vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;
   const float K = 1.0 / 65535.0;
 
@@ -259,26 +279,16 @@ void main() {
   acc += T * c2.a * c2.rgb * 0.6;
   T *= 1.0 - c2.a;
 
-  vec3 bg = vec3(0.0);
-  bool captured = B.z == 65535u;
-  if (!captured && T > 0.02) {
-    // Unpack the sky direction (octahedral) and how close the ray came to the hole.
-    vec2 e = vec2(float(B.x), float(B.y)) * K * 2.0 - 1.0;
-    vec3 v = vec3(e, 1.0 - abs(e.x) - abs(e.y));
-    if (v.z < 0.0) v.xy = (1.0 - abs(v.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0);
-    v = normalize(v);
-    float x = float(B.z) * K * 8.0;                // how far above the photon-capture edge the ray passed
-    // Thin bright photon ring right at the shadow edge, then a broad faint warm halo.
-    bg += vec3(1.0, 0.72, 0.4) * 0.9 * exp(-x * 28.0);
-    bg += vec3(1.0, 0.45, 0.15) * 0.22 * exp(-x * 1.6);
-    // Faint colour clouds, very low contrast, just enough to take the flat black off the sky.
-    float neb = vnoise(v.xz * 3.0 + 7.0) * vnoise(v.xy * 4.5 + 3.0);
-    bg += (vec3(0.30, 0.12, 0.42) * neb + vec3(0.06, 0.20, 0.40) * neb * neb) * 0.16;
-    // Three star layers: a dense dim field, the main stars, and a few bigger bright ones.
-    bg += starLayer(v, 520.0, 0.990, 0.30, 0.55, 0.0);
-    bg += starLayer(v, 240.0, 0.993, 0.50, 1.00, 0.25);
-    bg += starLayer(v, 110.0, 0.997, 0.50, 1.35, 0.45);
+  // Sky: stored finished. Only the twinkle (a sine per star) is applied here.
+  vec4 S = texelFetch(uB, px, 0);
+  float code = floor(S.a * 255.0 + 0.5);
+  float m = 1.0;
+  if (code > 0.0) {
+    float cyc = 1.0 + floor(code / 64.0);
+    float ph  = (mod(code, 64.0) - 1.0) / 62.0 * 6.28318;
+    m = 1.0 + 0.28 * sin(6.28318 * cyc * uPhase + ph);
   }
+  vec3 bg = 2.5 * S.rgb * S.rgb * m;
   vec3 col = acc + T * bg;
 
   // Slight vignette.
@@ -333,8 +343,9 @@ void main() {
   const rRight = add(right.map(x => x * cr), up, sr), rUp = add(up.map(x => x * cr), right, -sr);
 
   // ---- the two stored-hit textures and the framebuffer that fills them ----
-  // Both are packed 16-bit integers (8 bytes a pixel each, see GEO). Raw 16-bit floats were too coarse
-  // (the lensed stars broke into dashes), but 16-bit fixed-point codes are as good as 32-bit floats here.
+  // A: the disk hits as packed 16-bit integers (8 bytes a pixel, see GEO). Raw 16-bit floats were too
+  // coarse, but 16-bit fixed-point codes are as good as 32-bit floats here.
+  // B: the finished sky as plain 8-bit colour (4 bytes a pixel), computed once.
   let texA = null, texB = null, fbo = null;
   function makeTex(unit, internal, w, h) {
     const t = gl.createTexture();
@@ -356,7 +367,7 @@ void main() {
     if (texB) gl.deleteTexture(texB);
     if (fbo) gl.deleteFramebuffer(fbo);
     texA = makeTex(0, gl.RGBA16UI, w, h);
-    texB = makeTex(1, gl.RGBA16UI, w, h);
+    texB = makeTex(1, gl.RGBA8, w, h);
     fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texA, 0);

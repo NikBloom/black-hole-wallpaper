@@ -14,8 +14,9 @@
 <canvas id="c"></canvas>
 <script>
 /* ===========================================================================
-   Looping black hole background. Fixed camera, one full-screen shader, no ray-marching loop
-   (each pixel is a closed-form estimate), 30 fps cap, pauses when the page is hidden.
+   Looping black hole background. Fixed camera, one full-screen shader that ray-marches every pixel
+   every frame (30 fps cap, pauses when the page is hidden). It needs no extra textures, so it uses
+   the least memory, but black_hole_bg_hd.html does the tracing once and is lighter on the GPU.
    Change the CONFIG block to adjust the angle, speed and cost.
    =========================================================================== */
 const CONFIG = {
