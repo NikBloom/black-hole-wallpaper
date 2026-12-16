@@ -35,20 +35,27 @@ It should also work in Wallpaper Engine as a web wallpaper. Or open it in a brow
 
 ## Native host (no Lively, no browser)
 
-`native/` has a tiny Windows program, `bhwall.exe` (about 280 KB), that runs the same shaders without Lively or WebView2.
-It draws into a window behind the desktop icons, and it only draws while the desktop has the focus.
+`native/` has a tiny Windows program, `bhwall.exe` (about 290 KB), that runs the same shaders without Lively or WebView2.
+It draws into a window behind the desktop icons and only draws while the desktop has the focus. It redraws just the part of
+the picture that moves (the disk) each frame and refreshes the sky strip by strip, and it times each frame to a screen refresh
+so the motion is even.
 
-Measured on the author's PC (Windows 11, Intel UHD 630, 1080p, desktop focused), against Lively playing the same version:
+Measured on the author's PC (Windows 11, Intel UHD 630, 1080p, desktop focused), playing the same version:
 
 | | Lively | native host |
 |---|---|---|
-| RAM (ASCII / Standard / NASA) | 651 / 652 / 709 MB | 78 / 92 / 123 MB |
-| CPU, share of one core | 5.0 / 2.6 / 3.4% | 1.8 / 1.8 / 1.9% |
-| GPU | 4.2 / 4.0 / 6.6% | 2.9 / 4.2 / 4.9% |
+| RAM (ASCII / Standard / NASA) | 651 / 652 / 709 MB | 87 / 104 / 135 MB |
+| CPU, share of one core | 5.0 / 2.6 / 3.4% | 0.0 / 0.3 / 0.9% |
+| GPU, the program (ASCII / Standard / NASA) | 4.2 / 4.0 / 6.6% | 4.3 / 6.1 / 6.5% |
+| GPU, the desktop compositor (dwm) | 3.5 / 3.1 / 1.7% | 3.4 / 5.7 / 4.2% |
 
-While another app has the focus the host draws nothing and uses no GPU. To save work it redraws only the box around the
-disk each frame and refreshes the whole sky every three seconds (the stars only twinkle slowly). That cut the time per
-frame to about half. The GPU counter on Intel graphics is relative and coarse, so treat small differences as noise.
+So the native host uses far less memory and CPU, but **GPU use is about the same** as Lively on this machine, not lower.
+The GPU counter on Intel graphics is relative and coarse, so treat small differences as noise. The host is meant to
+stop drawing while another app has the focus, but the pause is not yet measured precisely, so no GPU saving is claimed for it.
+
+The exe is not signed. Windows Smart App Control, if it is on, blocks unsigned programs it has no reputation for, so you may
+have to build it yourself and allow it. It keeps itself running: if Explorer restarts it starts a fresh copy (this restart path
+is not tested), and `bhwall.exe --stop` ends it for good.
 
 Build it with the Visual Studio 2022 Build Tools:
 

@@ -7,7 +7,9 @@
 //   bhwall.exe version --window     normal 1280x720 window (for testing, does not touch the desktop)
 //   bhwall.exe version --shot f.bmp render one frame at 1920x1080 into a bmp and exit (for checking the look)
 //   bhwall.exe version --always     never pause (to measure the cost of drawing)
-//   bhwall.exe --stop               ask a running copy to quit
+//   bhwall.exe version --bench      time 150 frames back to back, write bench.txt (--benchfull = redraw everything each frame)
+//   bhwall.exe version --trace      record real frame spacing for 150 frames, write trace.txt
+//   bhwall.exe --stop               ask a running copy to quit (it then does NOT restart itself)
 //
 // Pausing: it only draws while the desktop (or taskbar) has the focus, like Lively's "Applications focused = Pause".
 // A paused host does no GPU work at all and holds only its textures (a few MB).
@@ -307,8 +309,11 @@ static HWND findHost() {
   return w ? w : FindWindowW(L"BlackHoleWallpaperHost", nullptr);
 }
 
+static bool g_userQuit = false;   // true when --stop (WM_CLOSE) asked us to end; a destroy without it means Explorer went away
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-  if (m == WM_CLOSE || m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+  if (m == WM_CLOSE) { g_userQuit = true; PostQuitMessage(0); return 0; }
+  if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
   if (m == WM_ERASEBKGND) return 1;
   if (m == g_taskbarCreated && m) { g_reattach = true; return 0; }          // Explorer restarted: attach again
   if (m == WM_DISPLAYCHANGE) { g_reattach = true; return 0; }
@@ -332,6 +337,7 @@ static void attachToDesktop(HWND wnd) {
 // True while something else has the focus (a normal app window): then the wallpaper is hidden behind it, so skip drawing.
 static bool desktopVisible() {
   HWND fg = GetForegroundWindow(); if (!fg) return true;
+  if (IsIconic(fg) || !IsWindowVisible(fg)) return true;                      // e.g. after Show desktop: nothing is covering the wallpaper
   wchar_t cls[64] = {}; GetClassNameW(fg, cls, 64);
   return !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd")
       || !wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") || !wcscmp(cls, L"XamlExplorerHostIslandWindow") || fg == g_wnd;
@@ -382,13 +388,17 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
   DWORD style = (g_windowMode || offscreen) ? WS_OVERLAPPEDWINDOW : WS_POPUP;
   RECT rc = { 0, 0, g_W, g_H }; if (style == WS_OVERLAPPEDWINDOW) AdjustWindowRect(&rc, style, FALSE);
   if (!g_windowMode && !offscreen) {
-    HWND prog = FindWindowW(L"Progman", nullptr);
+    // At logon this can start before the shell exists: wait for it (up to a minute) instead of failing.
+    HWND prog = nullptr; for (int i = 0; i < 240 && !(prog = FindWindowW(L"Progman", nullptr)); i++) Sleep(250);
+    if (!prog) return 1;
+    for (int i = 0; i < 40 && !FindWindowExW(prog, nullptr, L"SHELLDLL_DefView", nullptr); i++) Sleep(250);
     SendMessageTimeoutW(prog, 0x052C, 0xD, 1, SMTO_NORMAL, 1000, nullptr);     // ask Explorer to prepare the wallpaper layer
     g_wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Black hole wallpaper",
                             WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, g_W, g_H, prog, nullptr, hi, nullptr);
     SetLayeredWindowAttributes(g_wnd, 0, 255, LWA_ALPHA);
   } else
   g_wnd = CreateWindowExW(0, wc.lpszClassName, L"Black hole wallpaper", style, 100, 100, rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hi, nullptr);
+  if (!g_wnd) return 1;
   g_host = g_wnd;
   if (!g_windowMode && !offscreen) {
     // The desktop layer only composes children of a layered host window (like Lively's). So the host is a plain layered window and
@@ -475,5 +485,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     }
   }
 done:
+  // Explorer restarted (or crashed): our window was a child of its desktop window and went with it. Start a fresh copy that
+  // waits for the new shell. An explicit --stop sets g_userQuit and is respected.
+  if (!g_userQuit && !g_windowMode && shot.empty()) {
+    wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH); std::wstring cmd = L"\"" + std::wstring(self) + L"\" " + ver; if (g_always) cmd += L" --always";
+    STARTUPINFOW si = { sizeof(si) }; PROCESS_INFORMATION pi = {}; Sleep(2000);
+    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+  }
   return 0;
 }
