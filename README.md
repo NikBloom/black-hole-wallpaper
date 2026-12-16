@@ -42,12 +42,13 @@ Measured on the author's PC (Windows 11, Intel UHD 630, 1080p, desktop focused),
 
 | | Lively | native host |
 |---|---|---|
-| RAM (ASCII / Standard / NASA) | 651 / 652 / 709 MB | 76 / 92 / 122 MB |
-| CPU, share of one core | 5.0 / 2.6 / 3.4% | 0.8 / 1.1 / 0.7% |
-| GPU | 4.2 / 4.0 / 6.6% | 4.7 / 7.1 / 8.8% |
+| RAM (ASCII / Standard / NASA) | 651 / 652 / 709 MB | 78 / 92 / 123 MB |
+| CPU, share of one core | 5.0 / 2.6 / 3.4% | 1.8 / 1.8 / 1.9% |
+| GPU | 4.2 / 4.0 / 6.6% | 2.9 / 4.2 / 4.9% |
 
-So the native host saves a lot of memory and some CPU, but it did **not** lower GPU use in this test; it was a little higher.
-The GPU counter on Intel graphics is relative and coarse, and the host's GPU path has not been tuned.
+While another app has the focus the host draws nothing and uses no GPU. To save work it redraws only the box around the
+disk each frame and refreshes the whole sky every three seconds (the stars only twinkle slowly). That cut the time per
+frame to about half. The GPU counter on Intel graphics is relative and coarse, so treat small differences as noise.
 
 Build it with the Visual Studio 2022 Build Tools:
 

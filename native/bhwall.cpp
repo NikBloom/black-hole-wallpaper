@@ -165,13 +165,15 @@ static GLuint mkTex(int unit, GLint internal, GLenum fmt, GLenum type, int w, in
 struct Renderer {
   virtual ~Renderer() {}
   virtual void resize(int W, int H) = 0;
-  virtual void draw(double phase, int W, int H) = 0;   // phase 0..1 inside the loop
+  // phase 0..1 inside the loop. full = redraw everything; otherwise only the part that moves (the disk) is redrawn.
+  virtual void draw(double phase, int W, int H, bool full) = 0;
   double fps = 15;
 };
 
 // Standard / HD / NASA: ray-trace once into two textures, then paint the moving disk each frame.
 struct Baked : Renderer {
   GLuint geo = 0, drw = 0, texA = 0, texB = 0, fboBake = 0, fboScene = 0, texScene = 0; int w = 0, h = 0; Cam cam;
+  int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;   // the part of the picture that moves (everything the disk can touch), in scene pixels
   std::string vert, geoSrc, fragSrc;
   Baked(const std::string& dir) {
     vert = readFile(dir + "\\vert.glsl"); geoSrc = readFile(dir + "\\geo.glsl"); fragSrc = readFile(dir + "\\frag.glsl");
@@ -191,23 +193,41 @@ struct Baked : Renderer {
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fail("bake framebuffer incomplete");
     glViewport(0, 0, w, h); glUseProgram(geo); glUniform2f(U(geo, "uRes"), (float)w, (float)h); setCam(geo, cam);
     glDrawArrays(GL_TRIANGLES, 0, 3);                       // the one and only ray-tracing pass
+    // Find where the disk can appear: any pixel with a disk hit. Only that box has to be redrawn every frame;
+    // the sky outside it only twinkles, which is refreshed rarely. Edges are aligned so the stretch to the screen stays exact.
+    {
+      std::vector<unsigned short> hit((size_t)w * h * 4); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, texA);
+      glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, hit.data());
+      int x0 = w, y0 = h, x1 = -1, y1 = -1;
+      for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { const unsigned short* p = &hit[((size_t)y * w + x) * 4]; if (p[0] || p[2]) { x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); } }
+      if (x1 < 0) { x0 = 0; y0 = 0; x1 = w - 1; y1 = h - 1; }
+      int a = w, b = W; while (b) { int t = a % b; a = b; b = t; }   // gcd(w, W)
+      int step = w / a;                                              // source step that maps to a whole number of screen pixels
+      auto down = [&](int v) { return std::max(0, (v / step) * step); }; auto up = [&](int v, int lim) { return std::min(lim, ((v + step - 1) / step) * step); };
+      rx0 = down(x0 - 8); ry0 = down(y0 - 8); rx1 = up(x1 + 9, w); ry1 = up(y1 + 9, h);
+      glBindFramebuffer(GL_FRAMEBUFFER, fboBake);
+    }
     glGenFramebuffers(1, &fboScene); glBindFramebuffer(GL_FRAMEBUFFER, fboScene);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texScene, 0);
     GLenum one = GL_COLOR_ATTACHMENT0; glDrawBuffers(1, &one);
     glUseProgram(drw); glUniform2f(U(drw, "uRes"), (float)w, (float)h); glUniform1f(U(drw, "uSpin"), (float)cf("spin"));
     glUniform1i(U(drw, "uA"), 0); glUniform1i(U(drw, "uB"), 1);
   }
-  void draw(double phase, int W, int H) override {
+  void draw(double phase, int W, int H, bool full) override {
     glBindFramebuffer(GL_FRAMEBUFFER, fboScene); glViewport(0, 0, w, h);
+    if (!full) { glEnable(GL_SCISSOR_TEST); glScissor(rx0, ry0, rx1 - rx0, ry1 - ry0); }
     glUseProgram(drw); glUniform1f(U(drw, "uPhase"), (float)phase); glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fboScene); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glBlitFramebuffer(0, 0, w, h, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_LINEAR);   // smooth stretch to the screen
+    if (full) glBlitFramebuffer(0, 0, w, h, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_LINEAR);   // smooth stretch to the screen
+    else      glBlitFramebuffer(rx0, ry0, rx1, ry1, (int)((long long)rx0 * W / w), (int)((long long)ry0 * H / h), (int)((long long)rx1 * W / w), (int)((long long)ry1 * H / h), GL_COLOR_BUFFER_BIT, GL_LINEAR);
   }
 };
 
 // ASCII: ray-march one sample per half cell, then turn each cell into a character from a GDI-drawn atlas.
 struct Ascii : Renderer {
-  GLuint p1 = 0, p2 = 0, texCells = 0, texAtlas = 0, fbo = 0; Cam cam; int cw = 8, ch = 16, cols = 1, rows = 1; std::wstring ramp;
+  GLuint p1 = 0, p2 = 0, texCells = 0, texAtlas = 0, fbo = 0; Cam cam; int sx0 = 0, sy0 = 0, sx1 = 1, sy1 = 1;
+  /* screen box that holds the moving disk */  int cw = 8, ch = 16, cols = 1, rows = 1; std::wstring ramp;
   Ascii(const std::string& dir) {
     std::string v = readFile(dir + "\\vert.glsl");
     p1 = program(v, readFile(dir + "\\frag.glsl"), "pass1"); p2 = program(v, readFile(dir + "\\frag2.glsl"), "pass2");
@@ -217,6 +237,7 @@ struct Ascii : Renderer {
   void resize(int W, int H) override {
     ch = std::max(8, (int)std::lround((double)H / cf("rows"))); cw = std::max(4, (int)std::lround(ch * 0.55));
     cols = (W + cw - 1) / cw; rows = (H + ch - 1) / ch; int n = (int)ramp.size();
+    rectKnown = false;
     if (texCells) { glDeleteTextures(1, &texCells); glDeleteTextures(1, &texAtlas); glDeleteFramebuffers(1, &fbo); }
     // Glyph atlas: one row, one cell per ramp character, drawn once with GDI (white on black, grey anti-aliasing).
     int aw = cw * n; HDC dc = CreateCompatibleDC(nullptr); BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -241,17 +262,27 @@ struct Ascii : Renderer {
     glUseProgram(p2); glUniform1i(U(p2, "uCells"), 0); glUniform1i(U(p2, "uAtlas"), 1);
     glUniform2f(U(p2, "uCell"), (float)cw, (float)ch); glUniform1f(U(p2, "uLevels"), (float)n); glUniform2f(U(p2, "uGrid"), (float)cols, (float)rows);
   }
-  void draw(double phase, int W, int H) override {
+  bool rectKnown = false;
+  void draw(double phase, int W, int H, bool full) override {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo); glViewport(0, 0, cols * 2, rows * 2);
     glUseProgram(p1); glUniform1f(U(p1, "uPhase"), (float)phase); glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!rectKnown) {   // first frame: find the cells that hold the disk and its halo (anything that is not empty sky)
+      std::vector<unsigned char> px((size_t)cols * 2 * rows * 2 * 4); glReadPixels(0, 0, cols * 2, rows * 2, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+      int x0 = cols, y0 = rows, x1 = -1, y1 = -1;
+      for (int y = 0; y < rows * 2; y++) for (int x = 0; x < cols * 2; x++) { const unsigned char* p = &px[((size_t)y * cols * 2 + x) * 4]; if (std::max(p[0], std::max(p[1], p[2])) > 3) { x0 = std::min(x0, x / 2); x1 = std::max(x1, x / 2); y0 = std::min(y0, y / 2); y1 = std::max(y1, y / 2); } }
+      if (x1 < 0) { x0 = 0; y0 = 0; x1 = cols - 1; y1 = rows - 1; }
+      sx0 = std::max(0, (x0 - 2) * cw); sy0 = std::max(0, (y0 - 2) * ch); sx1 = std::min(W, (x1 + 3) * cw); sy1 = std::min(H, (y1 + 3) * ch); rectKnown = true;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0); glViewport(0, 0, W, H);
+    if (!full) { glEnable(GL_SCISSOR_TEST); glScissor(sx0, sy0, sx1 - sx0, sy1 - sy0); }
     glUseProgram(p2); glUniform1f(U(p2, "uPhase"), (float)phase); glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SCISSOR_TEST);
   }
 };
 
 // ---- window plumbing ----
 static HWND g_wnd, g_host; static HDC g_dc; static HGLRC g_rc; static int g_W = 1920, g_H = 1080;
-static bool g_windowMode = false, g_always = false;
+static bool g_windowMode = false, g_always = false, g_bench = false, g_benchFull = false;
  static UINT g_taskbarCreated = 0; static bool g_reattach = false;
 
 // The host is a child of Progman, so FindWindow (top-level windows only) cannot find it.
@@ -292,7 +323,7 @@ static bool desktopVisible() {
 }
 
 static void createGL() {
-  PIXELFORMATDESCRIPTOR pfd = { sizeof(pfd), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER | 0x00008000 /*PFD_SUPPORT_COMPOSITION: let DWM compose this window*/, PFD_TYPE_RGBA, 32, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0, 0, 0, PFD_MAIN_PLANE, 0,0,0,0 };
+  PIXELFORMATDESCRIPTOR pfd = { sizeof(pfd), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | 0x00008000 /*PFD_SUPPORT_COMPOSITION: let DWM compose this window*/, PFD_TYPE_RGBA, 32, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0, 0, 0, PFD_MAIN_PLANE, 0,0,0,0 };
   g_dc = GetDC(g_wnd); int pf = ChoosePixelFormat(g_dc, &pfd); SetPixelFormat(g_dc, pf, &pfd);
   HGLRC tmp = wglCreateContext(g_dc); wglMakeCurrent(g_dc, tmp);
   auto create = (PFN_wglCreateContextAttribsARB)wglGetProcAddress("wglCreateContextAttribsARB");
@@ -304,7 +335,7 @@ static void createGL() {
 }
 
 static void saveBmp(const char* path, int W, int H) {
-  std::vector<unsigned char> px((size_t)W * H * 4); glReadBuffer(GL_BACK); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  std::vector<unsigned char> px((size_t)W * H * 4); glReadBuffer(GL_FRONT); glPixelStorei(GL_PACK_ALIGNMENT, 1);
   glReadPixels(0, 0, W, H, GL_BGRA, GL_UNSIGNED_BYTE, px.data());
   BITMAPFILEHEADER fh = { 0x4D42, (DWORD)(54 + px.size()), 0, 0, 54 }; BITMAPINFOHEADER ih = { sizeof(ih), W, H, 1, 32, BI_RGB, (DWORD)px.size(), 0, 0, 0, 0 };
   FILE* f = fopen(path, "wb"); fwrite(&fh, sizeof(fh), 1, f); fwrite(&ih, sizeof(ih), 1, f); fwrite(px.data(), 1, px.size(), f); fclose(f);
@@ -316,7 +347,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
   std::wstring ver = L"nasa", shot; bool stop = false;
   for (int i = 1; i < argc; i++) {
     std::wstring a = argv[i];
-    if (a == L"--window") g_windowMode = true; else if (a == L"--stop") stop = true; else if (a == L"--always") g_always = true;
+    if (a == L"--window") g_windowMode = true; else if (a == L"--stop") stop = true; else if (a == L"--always") g_always = true; else if (a == L"--bench") g_bench = true; else if (a == L"--benchfull") { g_bench = true; g_benchFull = true; }
     else if (a == L"--shot" && i + 1 < argc) shot = argv[++i]; else ver = a;
   }
   if (stop) { HWND w = findHost(); if (w) PostMessageW(w, WM_CLOSE, 0, 0); return 0; }
@@ -356,12 +387,20 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
   LARGE_INTEGER fq, t0; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
   auto phaseNow = [&]() { LARGE_INTEGER n; QueryPerformanceCounter(&n); double s = (double)(n.QuadPart - t0.QuadPart) / fq.QuadPart + 8.0; return fmod(s, cf("loopSeconds")) / cf("loopSeconds"); };
   if (offscreen) {                                                           // one frame to a file, for checking the look
-    glViewport(0, 0, g_W, g_H); r->draw(0.0 + 8.0 / cf("loopSeconds"), g_W, g_H); saveBmp(std::string(shot.begin(), shot.end()).c_str(), g_W, g_H); return 0;
+    glViewport(0, 0, g_W, g_H); r->draw(0.0 + 8.0 / cf("loopSeconds"), g_W, g_H, true); saveBmp(std::string(shot.begin(), shot.end()).c_str(), g_W, g_H); return 0;
+  }
+  if (g_bench) {                                                             // time N frames back to back (no vsync) and write the average
+    auto swap = (PFN_wglSwapIntervalEXT)wglGetProcAddress("wglSwapIntervalEXT"); if (swap) swap(0);
+    glViewport(0, 0, g_W, g_H); for (int i = 0; i < 10; i++) { r->draw(0.1, g_W, g_H, true); glFlush(); } glFinish();
+    LARGE_INTEGER a, b; QueryPerformanceCounter(&a); const int N = 150;
+    for (int i = 0; i < N; i++) { glViewport(0, 0, g_W, g_H); r->draw(i / (double)N, g_W, g_H, g_benchFull || i % 45 == 0); glFlush(); } glFinish();
+    QueryPerformanceCounter(&b); double ms = 1000.0 * (b.QuadPart - a.QuadPart) / fq.QuadPart / N;
+    FILE* f = fopen("bench.txt", "a"); if (f) { fprintf(f, "%ls: %.2f ms/frame\n", ver.c_str(), ms); fclose(f); } return 0;
   }
   if (!g_windowMode) attachToDesktop(g_host); else ShowWindow(g_wnd, SW_SHOW);
   HANDLE timer = CreateWaitableTimerW(nullptr, FALSE, nullptr); LARGE_INTEGER due; due.QuadPart = 0;
   LONG periodMs = (LONG)std::lround(1000.0 / r->fps); SetWaitableTimer(timer, &due, periodMs, nullptr, nullptr, FALSE);
-  bool visible = true; DWORD lastCheck = 0; bool needFirst = true;
+  bool visible = true; DWORD lastCheck = 0; bool needFirst = true; unsigned frameNo = 0; unsigned fullEvery = (unsigned)std::lround(r->fps * 3);
   for (;;) {
     DWORD wr = MsgWaitForMultipleObjects(1, &timer, FALSE, INFINITE, QS_ALLINPUT);
     MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { if (msg.message == WM_QUIT) goto done; TranslateMessage(&msg); DispatchMessageW(&msg); }
@@ -370,9 +409,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     DWORD now = GetTickCount();
     if (!g_windowMode && !g_always && now - lastCheck > 400) { lastCheck = now; bool v = desktopVisible(); if (v && !visible) needFirst = true; visible = v; }
     if (!visible) continue;                                                  // covered by another app: no GPU work at all
-    (void)needFirst; needFirst = false;
-    glViewport(0, 0, g_W, g_H); r->draw(phaseNow(), g_W, g_H);
-    SwapBuffers(g_dc);
+    bool full = needFirst || (frameNo++ % fullEvery == 0);     // the disk every frame; the whole sky every few seconds (it only twinkles slowly)
+    needFirst = false;
+    glViewport(0, 0, g_W, g_H); r->draw(phaseNow(), g_W, g_H, full);
+    glFlush();
   }
 done:
   return 0;
