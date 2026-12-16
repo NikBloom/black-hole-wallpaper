@@ -33,6 +33,27 @@ The quickest way: download `black_hole_wallpaper.zip` (or `_ascii.zip`, `_hd.zip
 
 It should also work in Wallpaper Engine as a web wallpaper. Or open it in a browser and press F11.
 
+## Native host (no Lively, no browser)
+
+`native/` has a tiny Windows program, `bhwall.exe` (about 280 KB), that runs the same shaders without Lively or WebView2.
+It draws into a window behind the desktop icons, and it only draws while the desktop has the focus, so it
+costs nothing while another app is in front. A browser-based wallpaper keeps roughly 500 to 700 MB of RAM
+allocated (measured in Lively, 650 to 710 MB for the whole Lively process tree); the native host measured 77 to 123 MB. GPU use of the native host
+while drawing has not been measured yet.
+
+Build it with the Visual Studio 2022 Build Tools:
+
+```
+cd native
+python gen_data.py     (extracts the shaders and settings from the HTML files into native\data)
+build.bat
+bhwall.exe nasa        (or ascii, standard, hd)
+bhwall.exe --stop
+```
+
+It was tested on Windows 11 (build 26300) with an Intel GPU, single monitor. It has no tray icon and no autostart; start
+it from a shortcut or Task Scheduler if you want it at logon.
+
 ## Settings
 
 Open the file in a text editor. The `CONFIG` block at the top has the camera angle, distance and

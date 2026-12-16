@@ -1,0 +1,4 @@
+native/bhwall.exe
+native/*.obj
+native/*.log
+native/data/
