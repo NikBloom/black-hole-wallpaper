@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
+#include <dwmapi.h>
 #include <GL/gl.h>
 #include <cmath>
 #include <cstdio>
@@ -31,6 +32,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shcore.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 // ---- OpenGL entry points beyond 1.1, loaded by hand so no extra library is needed ----
 #define GL_TEXTURE0 0x84C0
@@ -409,14 +411,33 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     FILE* f = fopen("bench.txt", "a"); if (f) { fprintf(f, "%ls: %.2f ms/frame\n", ver.c_str(), ms); fclose(f); } return 0;
   }
   if (!g_windowMode) attachToDesktop(g_host); else ShowWindow(g_wnd, SW_SHOW);
-  HANDLE timer = CreateWaitableTimerW(nullptr, FALSE, nullptr); LARGE_INTEGER due; due.QuadPart = 0;
-  LONG periodMs = (LONG)std::lround(1000.0 / r->fps); SetWaitableTimer(timer, &due, periodMs, nullptr, nullptr, FALSE);
+  // Frame pacing. A plain timer ticks every 15.6 ms at best, so frames at 12 fps arrive 66 to 100 ms apart and the motion judders.
+  // Instead: a high-resolution timer, and every frame is aimed at a screen refresh (vblank) a whole number of refreshes after the
+  // last one, so the spacing is exact (for example every 5th refresh at 60 Hz = 12 fps). The draw starts a few ms before the vblank.
+  HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+  long long lastVB = 0; int everyN = 0; const long long lead = fq.QuadPart * 6 / 1000;
+  auto qpcNow = [&]() { LARGE_INTEGER n; QueryPerformanceCounter(&n); return (long long)n.QuadPart; };
+  auto schedule = [&]() {
+    DWM_TIMING_INFO ti = {}; ti.cbSize = sizeof(ti); long long now = qpcNow(), target;
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.qpcRefreshPeriod > 0) {
+      long long per = (long long)ti.qpcRefreshPeriod, vb = (long long)ti.qpcVBlank;
+      if (!everyN) everyN = std::max(1, (int)std::lround((double)fq.QuadPart / per / r->fps));   // refreshes per frame
+      long long want = (lastVB ? lastVB : now) + everyN * per;
+      if (want < now + lead) { long long k = (now + lead - vb + per - 1) / per; want = vb + k * per; }   // fell behind: next refresh we can make
+      long long k = (long long)std::llround((double)(want - vb) / per); target = vb + k * per; lastVB = target;   // snap to the refresh grid
+    } else { target = (lastVB ? lastVB : now) + (long long)(fq.QuadPart / r->fps); lastVB = target; }
+    long long dueQ = std::max(0LL, target - lead - now); LARGE_INTEGER due; due.QuadPart = -(dueQ * 10000000LL / fq.QuadPart);
+    SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+  };
+  schedule();
   bool visible = true; DWORD lastCheck = 0; bool needFirst = true; unsigned frameNo = 0; unsigned fullEvery = (unsigned)std::lround(r->fps * 3);
   for (;;) {
     DWORD wr = MsgWaitForMultipleObjects(1, &timer, FALSE, INFINITE, QS_ALLINPUT);
     MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { if (msg.message == WM_QUIT) goto done; TranslateMessage(&msg); DispatchMessageW(&msg); }
     if (g_reattach) { g_reattach = false; if (!g_windowMode) { g_W = GetSystemMetrics(SM_CXSCREEN); g_H = GetSystemMetrics(SM_CYSCREEN); attachToDesktop(g_host); r->resize(g_W, g_H); needFirst = true; } }
     if (wr != WAIT_OBJECT_0) continue;
+    schedule();                                                              // aim the next frame before doing this one
     DWORD now = GetTickCount();
     if (!g_windowMode && !g_always && now - lastCheck > 400) { lastCheck = now; bool v = desktopVisible(); if (v && !visible) needFirst = true; visible = v; }
     if (!visible) continue;                                                  // covered by another app: no GPU work at all
