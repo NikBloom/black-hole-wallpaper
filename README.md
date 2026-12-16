@@ -1,31 +1,33 @@
 # Black hole wallpaper
 
-![Preview of the black hole wallpaper](assets/preview.jpg)
-
 An animated black hole that loops, for use as a desktop wallpaper or a web page background.
 It is a single HTML file with no dependencies and it makes no network requests.
 
-There are two versions:
+There are four versions, from lightest to most detailed:
 
-- `black_hole_bg.html`: the standard one. One WebGL2 shader that bends each ray through the
-  hole's gravity field every frame, capped at 30 fps, rendered at 75% of the window size. It keeps
-  no extra textures, so it uses the least memory.
-- `black_hole_bg_hd.html`: the optional high resolution one. The camera is fixed, so the ray
-  tracing is done once and stored in textures. Each frame after that only paints the moving disk
-  and the stars, so it can run at native resolution (up to 2560 wide) at 15 fps. It has finer
-  streaks in the disk, brighter beaming on one side, a thin photon ring and nicer stars.
-  It stores the traced result and the finished starry sky in packed textures, 12 bytes a pixel, and needs only WebGL2.
+| File | What it is |
+|---|---|
+| `black_hole_bg_ascii.html` | The black hole drawn in text characters. Only one ray per character cell, so it is the lightest to compute. 12 fps. |
+| `black_hole_bg.html` | Standard. The ray tracing and the starry sky are done once at 60% of the window size and stretched smoothly, then each frame only paints the moving disk and stars. 20 fps. |
+| `black_hole_bg_hd.html` | HD. Same idea at native resolution (up to 2560 wide), 15 fps, with finer streaks, brighter beaming on one side and nicer stars. |
+| `black_hole_bg_nasa.html` | Styled after the NASA Goddard visualization by Jeremy Schnittman: sheared bright and dark lanes, a layered photon ring, strong Doppler brightening, a broad ring of the disk's underside, and a richer coloured star field. |
 
-Both stop drawing when hidden. The lensing is a simple approximation, not a full simulation.
+The three graphics versions store the traced result and the finished sky in packed textures
+(12 bytes a pixel) and need only WebGL2. All of them stop drawing when hidden. The lensing is a
+simple ray-marched approximation, not a full simulation.
 
-![Preview of the HD version](assets/preview_hd.jpg)
+| ASCII | Standard |
+|---|---|
+| ![ASCII version](assets/preview_ascii.jpg) | ![Standard version](assets/preview.jpg) |
+| **HD** | **NASA style** |
+| ![HD version](assets/preview_hd.jpg) | ![NASA style version](assets/preview_nasa.jpg) |
 
 ## Use it with Lively Wallpaper (Windows)
 
-The quickest way: download `black_hole_wallpaper.zip` (or `black_hole_wallpaper_hd.zip` for the HD version) from the [latest release](https://github.com/NikBloom/black-hole-wallpaper/releases/latest) and drag it into the Lively window. Or do it by hand:
+The quickest way: download `black_hole_wallpaper.zip` (or `_ascii.zip`, `_hd.zip`, `_nasa.zip` for the other versions) from the [latest release](https://github.com/NikBloom/black-hole-wallpaper/releases/latest) and drag it into the Lively window. Or do it by hand:
 
 1. Install [Lively Wallpaper](https://www.rocksdanister.com/lively/). It is free and open source.
-2. Download `black_hole_bg.html` (or `black_hole_bg_hd.html`).
+2. Download the HTML file of the version you want.
 3. In Lively, click **+**, choose **Choose a file**, pick the HTML file and confirm.
 4. Open the **...** menu on the new tile and choose **Set as Wallpaper**.
 
@@ -44,6 +46,8 @@ the wallpaper again.
 A browser engine with WebGL2. Lively uses WebView2, which has it.
 
 ## Credits
+
+The NASA style version follows the look of the [NASA Goddard visualization](https://phys.org/news/2019-09-nasa-visualization-black-hole-warped.html) (Jeremy Schnittman); no NASA image or code is used.
 
 Inspired by [kavan010/black_hole](https://github.com/kavan010/black_hole). This is a separate,
 much simpler version and does not use any of its code.

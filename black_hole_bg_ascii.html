@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Black hole background (ASCII)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* ===========================================================================
+   Looping black hole background drawn in text characters. Fixed camera, loops exactly.
+   Step 1: the black hole is ray-marched at ONE pixel per character cell (a few thousand pixels, so
+           it is very cheap), giving a colour and a brightness for every cell.
+   Step 2: a second shader turns each cell's brightness into a character (space . : - = + * # % @)
+           taken from a small font atlas, and tints it with that cell's colour.
+   Nothing is stored between frames except a tiny image and the atlas. Needs WebGL2 only.
+   Change the CONFIG block to adjust the angle, speed, character size and cost.
+   =========================================================================== */
+const CONFIG = {
+  elevationDeg: 11, azimuthDeg: 0, distance: 18, fovDeg: 50, rollDeg: -8, lookOffsetX: 0.0, lookOffsetY: 0.0,
+  loopSeconds:  120,    // the motion repeats exactly every N seconds
+  spin:         3,      // inner edge revolutions per loop
+  rows:         60,     // character rows on screen (more rows = finer text, a little more work)
+  fps:          12,     // frame-rate cap. Characters change in steps, so 12 looks natural and costs the least.
+  ramp:         ' .,:;-=+*#%@',   // dark to bright. Space = nothing.
+  font:         'bold {h}px Consolas, "Courier New", monospace'
+};
+
+const VERT = `#version 300 es
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// Pass 1: one pixel per character cell.
+const FRAG = `#version 300 es
+precision highp float;   // the hash noise needs this (mediump gives blocky artifacts)
+uniform vec2  uRes;
+uniform float uTime;      // seconds, already wrapped by JS to one loop period
+uniform float uPhase;     // 0..1 position inside the loop
+uniform float uSpin;
+uniform vec3  uPos, uRight, uUp, uFwd;
+uniform float uTanHalf;
+uniform vec2  uCell;       // size of one character cell in screen pixels (a cell is taller than wide)
+out vec4 outColor;
+
+const float RS = 0.7;                 // black-hole radius. Capture radius is 2.598*RS = 1.82, which stays inside the disk inner edge R1 so the shadow never cuts into the disk sides
+const float R1 = 2.2, R2 = 5.2;       // disk inner/outer radius, same ratios as the original
+const float PERIOD = 1.0;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+// Smooth value noise. A raw hash aliases badly at high frequency.
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1, 0)), f.x),
+             mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), f.x), f.y);
+}
+
+// Orbiting gas grains. The disk is split into thin rings and each ring turns as a rigid body by a
+// whole number of revolutions per loop (inner rings more, outer rings fewer). Smooth differential
+// rotation would shear the pattern into streaks over time, and a rigid ring does not. The loop
+// also closes exactly. The noise wraps around each ring, so there is no seam.
+const float NRING = 22.0;   // coarse: one character is many pixels, finer rings would just flicker
+vec2 grainsRing(float ang, float ring) {
+  float rn   = max((ring + 0.5) / NRING, 0.44);
+  float n    = max(1.0, floor(uSpin * pow(0.44 / rn, 1.5) + 0.5));   // whole revolutions per loop
+  float a    = ang - 6.28318 * n * uPhase;
+  float u    = fract(a / 6.28318);                                   // 0..1 around the ring
+
+  // Fine sparkles: M cells around the ring, smooth (periodic) interpolation between cells.
+  float M  = floor(12.0 + 26.0 * rn);
+  float x  = u * M, i0 = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  float g = mix(hash21(vec2(mod(i0, M), ring)), hash21(vec2(mod(i0 + 1.0, M), ring)), f);
+  float grain = smoothstep(0.78, 1.0, g);
+
+  // Broader streaky clumps: fewer cells, shared by groups of three rings.
+  float M2 = max(4.0, floor(M / 3.5));
+  float x2 = u * M2, j0 = floor(x2), f2 = fract(x2);
+  f2 = f2 * f2 * (3.0 - 2.0 * f2);
+  float ring2 = floor(ring / 3.0) + 101.0;
+  float clump = mix(hash21(vec2(mod(j0, M2), ring2)), hash21(vec2(mod(j0 + 1.0, M2), ring2)), f2);
+  return vec2(grain, clump);
+}
+
+// Blend the two nearest rings so the grains fade smoothly across the radius. With one ring per
+// pixel band they showed up as hard rectangular blocks.
+vec2 grains(float ang, float r) {
+  float rb = r * NRING - 0.5;
+  float r0 = floor(rb);
+  float t  = smoothstep(0.0, 1.0, fract(rb));
+  return mix(grainsRing(ang, r0), grainsRing(ang, r0 + 1.0), t);
+}
+
+// Disk colour: the original (1, r, 0.2) with alpha r, plus orbiting grains (see grains() above).
+// The edges fade over a short distance instead of cutting off, which removes the stair-step edge.
+vec4 diskShade(vec3 h) {
+  float rr = length(h.xz);
+  float edge = smoothstep(R1, R1 + 0.10, rr) * (1.0 - smoothstep(R2 - 0.14, R2, rr));
+  if (edge <= 0.0) return vec4(0.0);
+  float r = rr / R2;
+  float ang = atan(h.z, h.x);
+
+  vec2 g = grains(ang, r);
+
+  float shade = 0.75 + 0.5 * g.y + 0.9 * g.x;
+  // Palette after the NASA black hole render: bright orange near the hole, deepening to dark red at the
+  // outer edge, with the hottest grains pushed toward yellow.
+  vec3 col = mix(vec3(1.0, 0.52, 0.12), vec3(0.50, 0.05, 0.01), smoothstep(0.42, 1.0, r)) * shade * 1.3;
+  col += vec3(0.65, 0.40, 0.12) * g.x * (1.0 - smoothstep(0.42, 0.9, r));         // hot yellow-orange grains
+  col += vec3(0.45, 0.25, 0.08) * (1.0 - smoothstep(0.0, 0.2, r - 0.44));   // hotter inner edge
+  return vec4(col, clamp(r + 0.25 * g.x, 0.0, 1.0) * edge);
+}
+
+// One layer of stars on a 3D cell grid (a lat/long grid streaks near the poles). Each star has its
+// own size, brightness and tint, and twinkles a little. Whole twinkle cycles per loop keep the loop closed.
+vec3 starLayer(vec3 dir, float scale, float thresh, float size, float bright) {
+  vec3 q = dir * scale;
+  vec3 sc = floor(q);
+  vec2 key = sc.xy + sc.z * 7.31 + scale;
+  float h = hash21(key);
+  if (h <= thresh) return vec3(0.0);
+  float h2 = hash21(key + 17.7), h3 = hash21(key + 91.3);
+  float rad = size * mix(0.5, 1.0, h2);
+  float dist = length(fract(q) - 0.5);
+  float core = smoothstep(rad, 0.0, dist);
+  // The rare brightest stars get a soft glow around the core.
+  float big = step(0.75, h2) * step(0.5, h3);
+  core += big * 0.35 / (1.0 + dist * dist * 90.0) * smoothstep(0.5, 0.2, dist);
+  float tw = 0.78 + 0.22 * sin(6.28318 * (1.0 + floor(h3 * 4.0)) * uPhase + h * 400.0);
+  vec3 tint = mix(vec3(0.7, 0.85, 1.0), vec3(1.0, 0.88, 0.7), h3);   // blue-white .. warm
+  return tint * core * (0.5 + 0.7 * h2) * bright * tw;
+}
+
+void main() {
+  // Each pixel of this tiny image is one character cell. Map it back to screen pixels so the picture is not squashed.
+  vec2 uv = (gl_FragCoord.xy * uCell * 2.0 - uRes) / uRes.y;
+  vec3 d = normalize(uv.x * uTanHalf * uRight + uv.y * uTanHalf * uUp + uFwd);
+  vec3 o = uPos;                                   // hole at the origin
+
+  // Ray march in the Schwarzschild field: a = -1.5 rs h^2 p / r^5 (the photon orbit equation in
+  // Cartesian form, h = angular momentum per unit energy). This replaced a one-kick shortcut whose
+  // seams left a lumpy outline and kinks on the disk. The bend is now continuous, so the disk is a
+  // smooth lensed ring, and the shadow, the arc over the hole and the thin second image all appear.
+  // Only the part of the path inside a bounding sphere is marched, which keeps it cheap.
+  const float RB = 14.0;
+  vec3 p = o, v = d;
+  float tb = -dot(o, d);
+  float bimp = length(o + d * tb);
+  vec3 acc = vec3(0.0);
+  float T = 1.0;                                   // transmittance through the disk layers so far
+  bool captured = false;
+  float minr = 1e3;
+  if (tb > 0.0 && bimp < RB) {
+    p = o + d * (tb - sqrt(RB * RB - bimp * bimp));   // enter the bounding sphere
+    vec3 L = cross(p, v);
+    float h2 = dot(L, L);
+    for (int i = 0; i < 110; i++) {
+      float r = length(p);
+      minr = min(minr, r);
+      if (r < RS) { captured = true; break; }
+      if (r > RB + 0.5 && dot(p, v) > 0.0) break;
+      float dt = min(0.2 * max(r - 0.5 * RS, 0.1), r < 9.0 ? 0.6 : 1.5);
+      vec3 a = -1.5 * RS * h2 * p / (r * r * r * r * r);
+      v = normalize(v + a * dt);
+      vec3 pn = p + v * dt;
+      if (p.y * pn.y < 0.0) {                      // crossed the disk plane
+        float s = p.y / (p.y - pn.y);
+        vec4 c = diskShade(mix(p, pn, s));
+        // Later images (the ring under the hole) are dimmer, as in the film's look.
+        acc += T * c.a * c.rgb * (T < 0.999 ? 0.6 : 1.0);
+        T *= 1.0 - c.a;
+        if (T < 0.02) break;
+      }
+      p = pn;
+    }
+  } else if (abs(d.y) > 1e-5) {
+    // Ray misses the bounding sphere or points away: straight line, plain disk test not needed.
+  }
+
+  vec3 bg = vec3(0.0);
+  if (!captured && T > 0.02) {
+    // Faint warm halo around the shadow.
+    float halo = exp(-(minr - 2.598 * RS) * 1.6);
+    bg += vec3(1.0, 0.7, 0.4) * halo * 0.22 * (bimp < RB ? 1.0 : 0.0);
+  }
+  vec3 col = acc + T * bg;
+
+  // Slight vignette.
+  float vig = 1.0 - 0.35 * dot(uv * 0.5, uv * 0.5);
+  outColor = vec4(col * vig * 0.5, captured ? 0.0 : 1.0);   // rgb stored at half value so bright cells do not clip; alpha 0 = inside the shadow (no stars there)
+}`;
+
+// Pass 2: pick the character for each cell from its brightness, then draw that glyph's pixels.
+const FRAG2 = `#version 300 es
+precision highp float;
+uniform sampler2D uCells;   // pass-1 image, one texel per cell
+uniform sampler2D uAtlas;   // glyphs side by side, white on black, one row
+uniform vec2  uCell;        // cell size in pixels
+uniform float uLevels;      // number of characters in the ramp
+uniform float uPhase;       // 0..1 position in the loop, for star twinkle
+uniform vec2  uGrid;        // cells across and down
+out vec4 outColor;
+void main() {
+  vec2 cellId = floor(gl_FragCoord.xy / uCell);
+  // Pass 1 holds 2x2 samples per cell; LINEAR filtering at the cell centre averages them, so thin rings stay solid.
+  vec4 t = texture(uCells, (cellId + 0.5) / uGrid);
+  vec3 c = t.rgb * 2.0;                                          // undo the half-value storage
+  float L = max(c.r, max(c.g, c.b));
+  // Soft shoulder so the bright disk uses the dense characters and the faint halo uses dots.
+  float lum = 1.0 - exp(-L * 2.6);
+  float idx = floor(lum * (uLevels - 0.01) + 0.5);
+  idx = L < 0.02 ? 0.0 : clamp(max(idx, 1.0), 1.0, uLevels - 1.0);   // never past the last glyph in the atlas
+  vec3 starTint = vec3(0.0);
+  if (idx < 0.5) {
+    // Stars: exactly one character per star, chosen per cell by a hash (not lensed, which no one can see in text).
+    float h = fract(sin(dot(cellId, vec2(12.9898, 78.233))) * 43758.5453);
+    if (h > 0.965 && t.a > 0.5) {
+      float h2 = fract(h * 97.3), h3 = fract(h * 311.7);
+      float tw = 0.65 + 0.35 * sin(6.28318 * (1.0 + floor(h3 * 4.0)) * uPhase + h * 400.0);   // whole cycles per loop
+      float b = (0.35 + 0.65 * h2) * tw;
+      idx = b > 0.72 ? 5.0 : (b > 0.5 ? 3.0 : 1.0);            // . or : or +  (bigger = brighter)
+      c = mix(vec3(0.7, 0.85, 1.0), vec3(1.0, 0.88, 0.7), h3) * b * 0.9;
+      L = max(c.r, max(c.g, c.b));
+    } else { outColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+  }
+  vec2 local = gl_FragCoord.xy - cellId * uCell;
+  // The atlas was drawn top-down, so flip the row.
+  vec2 at = vec2(idx * uCell.x + local.x, uCell.y - local.y);
+  float m = texelFetch(uAtlas, ivec2(at), 0).r;
+  // Colour keeps its hue but is lifted so dim characters stay readable.
+  vec3 tint = c / max(L, 1e-3);
+  outColor = vec4(tint * m * clamp(0.35 + 1.3 * lum, 0.0, 1.25), 1.0);
+}`;
+
+(function main() {
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false,
+                                           powerPreference: 'low-power', preserveDrawingBuffer: false });
+  if (!gl) return;
+  function program(fs) {
+    const mk = (t, src) => { const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const p = gl.createProgram();
+    gl.attachShader(p, mk(gl.VERTEX_SHADER, VERT)); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+  const p1 = program(FRAG), p2 = program(FRAG2);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND);
+  const U = (p, n) => gl.getUniformLocation(p, n);
+  const u1 = { res: U(p1,'uRes'), phase: U(p1,'uPhase'), spin: U(p1,'uSpin'), pos: U(p1,'uPos'), right: U(p1,'uRight'),
+               up: U(p1,'uUp'), fwd: U(p1,'uFwd'), tan: U(p1,'uTanHalf'), cell: U(p1,'uCell') };
+  const u2 = { cells: U(p2,'uCells'), atlas: U(p2,'uAtlas'), cell: U(p2,'uCell'), levels: U(p2,'uLevels'), phase: U(p2,'uPhase'), grid: U(p2,'uGrid') };
+
+  // ---- fixed camera (same as the other versions) ----
+  const rad = x => x * Math.PI / 180;
+  const el = rad(CONFIG.elevationDeg), az = rad(CONFIG.azimuthDeg), D = CONFIG.distance;
+  const pos = [D * Math.cos(el) * Math.sin(az), D * Math.sin(el), D * Math.cos(el) * Math.cos(az)];
+  const norm = v => { const l = Math.hypot(...v); return v.map(x => x / l); };
+  const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const add = (a, b, k) => a.map((x, i) => x + b[i] * k);
+  let fwd = norm(pos.map(x => -x)), right = norm(cross(fwd, [0, 1, 0])), up = cross(right, fwd);
+  fwd = norm(add(add(fwd, right, -CONFIG.lookOffsetX * 0.4), up, -CONFIG.lookOffsetY * 0.4));
+  right = norm(cross(fwd, [0, 1, 0])); up = cross(right, fwd);
+  const cr = Math.cos(rad(CONFIG.rollDeg)), sr = Math.sin(rad(CONFIG.rollDeg));
+  const rRight = add(right.map(x => x * cr), up, sr), rUp = add(up.map(x => x * cr), right, -sr);
+  gl.useProgram(p1);
+  gl.uniform3fv(u1.pos, pos); gl.uniform3fv(u1.right, rRight); gl.uniform3fv(u1.up, rUp); gl.uniform3fv(u1.fwd, fwd);
+  gl.uniform1f(u1.tan, Math.tan(rad(CONFIG.fovDeg) / 2)); gl.uniform1f(u1.spin, CONFIG.spin);
+
+  // ---- textures ----
+  function tex(unit) {
+    const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+  let cellTex = tex(0), atlasTex = tex(1);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, cellTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  const fbo = gl.createFramebuffer();
+  let cols = 1, rows = 1, cw = 8, ch = 16;
+
+  function resize() {
+    // Cells are about twice as tall as wide, so a row count fixes the whole grid.
+    ch = Math.max(8, Math.round(innerHeight / CONFIG.rows));
+    cw = Math.max(4, Math.round(ch * 0.55));
+    canvas.width = innerWidth; canvas.height = innerHeight;
+    cols = Math.ceil(innerWidth / cw); rows = Math.ceil(innerHeight / ch);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+
+    // Glyph atlas: one row, one cell per ramp character, drawn once with the 2D canvas.
+    const n = CONFIG.ramp.length;
+    const a = document.createElement('canvas'); a.width = cw * n; a.height = ch;
+    const g = a.getContext('2d');
+    g.fillStyle = '#000'; g.fillRect(0, 0, a.width, a.height);
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.font = CONFIG.font.replace('{h}', Math.round(ch * 0.9));
+    for (let i = 0; i < n; i++) g.fillText(CONFIG.ramp[i], cw * i + cw / 2, ch / 2 + ch * 0.04);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, atlasTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, a.width, a.height, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+    const px = g.getImageData(0, 0, a.width, a.height).data, r8 = new Uint8Array(a.width * a.height);
+    for (let i = 0; i < r8.length; i++) r8[i] = px[i * 4];
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, a.width, a.height, 0, gl.RED, gl.UNSIGNED_BYTE, r8);
+
+    // Tiny image: one texel per cell.
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, cellTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, cols * 2, rows * 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);   // 2x2 samples per cell
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, cellTex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    gl.useProgram(p1); gl.uniform2f(u1.res, canvas.width, canvas.height); gl.uniform2f(u1.cell, cw / 2, ch / 2);
+    gl.useProgram(p2); gl.uniform1i(u2.cells, 0); gl.uniform1i(u2.atlas, 1);
+    gl.uniform2f(u2.cell, cw, ch); gl.uniform1f(u2.levels, n); gl.uniform2f(u2.grid, cols, rows);
+  }
+
+  function draw(ms) {
+    const T = CONFIG.loopSeconds, t = (ms / 1000) % T;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, cols * 2, rows * 2);
+    gl.useProgram(p1); gl.uniform1f(u1.phase, t / T);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(p2); gl.uniform1f(u2.phase, t / T);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  addEventListener('resize', () => { resize(); draw(performance.now()); });
+  resize();
+
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const step = 1000 / CONFIG.fps;
+  let last = 0, raf = 0;
+  function frame(ms) { raf = requestAnimationFrame(frame); if (ms - last < step - 1) return; last = ms; draw(ms); }
+  function start() { if (!raf && !reduced) raf = requestAnimationFrame(frame); }
+  function stop()  { cancelAnimationFrame(raf); raf = 0; }
+  document.addEventListener('visibilitychange', () => document.hidden ? stop() : start());
+  draw(performance.now() % 1000 + 8000);
+  start();
+})();
+</script>
+</body>
+</html>

@@ -55,8 +55,9 @@ void main() {
 // Shared constants and the small noise helpers, pasted into both shaders.
 const COMMON = `
 precision highp float;   // the hash noise needs this (mediump gives blocky artifacts)
-const float RS = 0.7;                 // black-hole radius. Capture radius is 2.598*RS = 1.82, inside the disk inner edge R1
+const float RS = 0.7;                 // black-hole radius. The marched shadow edge is at impact parameter BCRIT below
 const float R1 = 2.2, R2 = 5.2;       // disk inner/outer radius
+const float BCRIT = 2.76;                // measured shadow edge of this ray marcher (impact parameter). The analytic value 2.598*RS = 1.82 is NOT what the stepper gives.
 
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
@@ -135,6 +136,7 @@ void main() {
   vec2 h1 = vec2(0.0), h2 = vec2(0.0);             // disk hits as (radius, angle/2pi); radius 0 means none
   int nh = 0;
   bool captured = false;
+  bool early = false;                              // stopped after the 2nd disk crossing, before the ray was followed out
   float minr = 1e3;
   if (tb > 0.0 && bimp < RB) {
     p = o + d * (tb - sqrt(RB * RB - bimp * bimp));   // enter the bounding sphere
@@ -158,7 +160,7 @@ void main() {
           vec2 ha = vec2(rr, fract(atan(hp.z, hp.x) / 6.28318530718));
           if (nh == 0) h1 = ha; else h2 = ha;
           nh++;
-          if (nh == 2) { p = pn; break; }          // a third image is too faint to matter
+          if (nh == 2) { p = pn; early = true; break; }          // a third image is too faint to matter
         }
       }
       p = pn;
@@ -172,10 +174,13 @@ void main() {
   // A ray that fell into the hole sees nothing.
   vec3 sky = vec3(0.0);
   float code = 0.0;
-  if (!captured) {
-    float x = minr - 2.598 * RS;                   // how far above the photon-capture edge the ray passed
+  // A ray stopped early with an impact parameter inside the shadow would have fallen in: it must show no sky or photon ring.
+  if (!captured && !(early && bimp < BCRIT)) {
+    // Distance of this ray from the shadow edge, measured in impact parameter (the closest approach is NOT
+    // a usable measure: every escaping ray here passes at 2.1 or more). That gives an exactly circular ring.
+    float x = max(bimp - BCRIT, 0.0);
     // Thin bright photon ring right at the shadow edge, then a broad faint warm halo.
-    sky += vec3(1.0, 0.72, 0.4) * 0.9 * exp(-x * 28.0);
+    sky += vec3(1.0, 0.72, 0.4) * 0.9 * exp(-x * 26.0);
     sky += vec3(1.0, 0.45, 0.15) * 0.22 * exp(-x * 1.6);
     // Faint colour clouds, very low contrast, just enough to take the flat black off the sky.
     float neb = vnoise(v.xz * 3.0 + 7.0) * vnoise(v.xy * 4.5 + 3.0);
@@ -272,8 +277,10 @@ void main() {
   const float K = 1.0 / 65535.0;
 
   // Disk images, front to back: the first crossing, then the dimmer second one under the hole.
-  vec4 c1 = A.x == 0u ? vec4(0.0) : diskShade(mix(R1, R2, float(A.x - 1u) / 65534.0), float(A.y) * K * 6.28318);
-  vec4 c2 = A.z == 0u ? vec4(0.0) : diskShade(mix(R1, R2, float(A.z - 1u) / 65534.0), float(A.w) * K * 6.28318);
+  vec4 c1 = vec4(0.0), c2 = vec4(0.0);
+  // Early out: sky pixels (most of the screen) skip the disk shading completely.
+  if (A.x != 0u) c1 = diskShade(mix(R1, R2, float(A.x - 1u) / 65534.0), float(A.y) * K * 6.28318);
+  if (A.z != 0u) c2 = diskShade(mix(R1, R2, float(A.z - 1u) / 65534.0), float(A.w) * K * 6.28318);
   vec3 acc = c1.a * c1.rgb;
   float T = 1.0 - c1.a;
   acc += T * c2.a * c2.rgb * 0.6;
