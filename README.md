@@ -36,10 +36,18 @@ It should also work in Wallpaper Engine as a web wallpaper. Or open it in a brow
 ## Native host (no Lively, no browser)
 
 `native/` has a tiny Windows program, `bhwall.exe` (about 280 KB), that runs the same shaders without Lively or WebView2.
-It draws into a window behind the desktop icons, and it only draws while the desktop has the focus, so it
-costs nothing while another app is in front. A browser-based wallpaper keeps roughly 500 to 700 MB of RAM
-allocated (measured in Lively, 650 to 710 MB for the whole Lively process tree); the native host measured 77 to 123 MB. GPU use of the native host
-while drawing has not been measured yet.
+It draws into a window behind the desktop icons, and it only draws while the desktop has the focus.
+
+Measured on the author's PC (Windows 11, Intel UHD 630, 1080p, desktop focused), against Lively playing the same version:
+
+| | Lively | native host |
+|---|---|---|
+| RAM (ASCII / Standard / NASA) | 651 / 652 / 709 MB | 76 / 92 / 122 MB |
+| CPU, share of one core | 5.0 / 2.6 / 3.4% | 0.8 / 1.1 / 0.7% |
+| GPU | 4.2 / 4.0 / 6.6% | 4.7 / 7.1 / 8.8% |
+
+So the native host saves a lot of memory and some CPU, but it did **not** lower GPU use in this test; it was a little higher.
+The GPU counter on Intel graphics is relative and coarse, and the host's GPU path has not been tuned.
 
 Build it with the Visual Studio 2022 Build Tools:
 
