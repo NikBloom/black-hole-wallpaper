@@ -155,6 +155,8 @@ static void setCam(GLuint p, const Cam& c) {
   glUniform3fv(U(p, "uUp"), 1, c.up); glUniform3fv(U(p, "uFwd"), 1, c.fwd); glUniform1f(U(p, "uTanHalf"), c.tanHalf);
 }
 
+static GLuint g_out = 0;   // the persistent full-size canvas every frame is drawn into (only the moving part is redrawn); copied to the window each frame
+
 static GLuint mkTex(int unit, GLint internal, GLenum fmt, GLenum type, int w, int h, GLint filter, const void* data = nullptr) {
   GLuint t; glGenTextures(1, &t); glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GL_TEXTURE_2D, t);
   glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, fmt, type, data);
@@ -219,12 +221,12 @@ struct Baked : Renderer {
   void part(int x0, int y0, int x1, int y1, int W, int H) {   // redraw one rectangle of the scene and copy it to the screen
     glBindFramebuffer(GL_FRAMEBUFFER, fboScene); glEnable(GL_SCISSOR_TEST); glScissor(x0, y0, x1 - x0, y1 - y0);
     glDrawArrays(GL_TRIANGLES, 0, 3); glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, fboScene); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fboScene); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_out);
     glBlitFramebuffer(x0, y0, x1, y1, (int)((long long)x0 * W / w), (int)((long long)y0 * H / h), (int)((long long)x1 * W / w), (int)((long long)y1 * H / h), GL_COLOR_BUFFER_BIT, GL_LINEAR);
   }
   void draw(double phase, int W, int H, bool full, int band, int bands) override {
     glBindFramebuffer(GL_FRAMEBUFFER, fboScene); glViewport(0, 0, w, h); glUseProgram(drw); glUniform1f(U(drw, "uPhase"), (float)phase);
-    if (full) { glDrawArrays(GL_TRIANGLES, 0, 3); glBindFramebuffer(GL_READ_FRAMEBUFFER, fboScene); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    if (full) { glDrawArrays(GL_TRIANGLES, 0, 3); glBindFramebuffer(GL_READ_FRAMEBUFFER, fboScene); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_out);
                 glBlitFramebuffer(0, 0, w, h, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_LINEAR); return; }   // smooth stretch to the screen
     part(rx0, ry0, rx1, ry1, W, H);                                         // the disk, every frame
     int g = h, b2 = H; while (b2) { int t = g % b2; g = b2; b2 = t; } int sy = h / g;   // vertical step that maps to whole screen rows
@@ -282,7 +284,7 @@ struct Ascii : Renderer {
       if (x1 < 0) { x0 = 0; y0 = 0; x1 = cols - 1; y1 = rows - 1; }
       sx0 = std::max(0, (x0 - 2) * cw); sy0 = std::max(0, (y0 - 2) * ch); sx1 = std::min(W, (x1 + 3) * cw); sy1 = std::min(H, (y1 + 3) * ch); rectKnown = true;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0); glViewport(0, 0, W, H);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_out); glViewport(0, 0, W, H);
     glUseProgram(p2); glUniform1f(U(p2, "uPhase"), (float)phase);
     if (full) { glDrawArrays(GL_TRIANGLES, 0, 3); return; }
     glEnable(GL_SCISSOR_TEST);
@@ -336,7 +338,7 @@ static bool desktopVisible() {
 }
 
 static void createGL() {
-  PIXELFORMATDESCRIPTOR pfd = { sizeof(pfd), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | 0x00008000 /*PFD_SUPPORT_COMPOSITION: let DWM compose this window*/, PFD_TYPE_RGBA, 32, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0, 0, 0, PFD_MAIN_PLANE, 0,0,0,0 };
+  PIXELFORMATDESCRIPTOR pfd = { sizeof(pfd), 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER | 0x00008000 /*PFD_SUPPORT_COMPOSITION: let DWM compose this window*/, PFD_TYPE_RGBA, 32, 0,0,0,0,0,0,0,0,0,0,0,0,0, 0, 0, 0, PFD_MAIN_PLANE, 0,0,0,0 };
   g_dc = GetDC(g_wnd); int pf = ChoosePixelFormat(g_dc, &pfd); SetPixelFormat(g_dc, pf, &pfd);
   HGLRC tmp = wglCreateContext(g_dc); wglMakeCurrent(g_dc, tmp);
   auto create = (PFN_wglCreateContextAttribsARB)wglGetProcAddress("wglCreateContextAttribsARB");
@@ -348,7 +350,7 @@ static void createGL() {
 }
 
 static void saveBmp(const char* path, int W, int H) {
-  std::vector<unsigned char> px((size_t)W * H * 4); glReadBuffer(GL_FRONT); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  std::vector<unsigned char> px((size_t)W * H * 4); glReadBuffer(GL_BACK); glPixelStorei(GL_PACK_ALIGNMENT, 1);
   glReadPixels(0, 0, W, H, GL_BGRA, GL_UNSIGNED_BYTE, px.data());
   BITMAPFILEHEADER fh = { 0x4D42, (DWORD)(54 + px.size()), 0, 0, 54 }; BITMAPINFOHEADER ih = { sizeof(ih), W, H, 1, 32, BI_RGB, (DWORD)px.size(), 0, 0, 0, 0 };
   FILE* f = fopen(path, "wb"); fwrite(&fh, sizeof(fh), 1, f); fwrite(&ih, sizeof(ih), 1, f); fwrite(px.data(), 1, px.size(), f); fclose(f);
@@ -396,17 +398,31 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
   createGL();
   GLuint vao; glGenVertexArrays(1, &vao); glBindVertexArray(vao); glDisable(GL_DEPTH_TEST);
   Renderer* r = (ver == L"ascii") ? (Renderer*)new Ascii(d) : (Renderer*)new Baked(d);
-  r->resize(g_W, g_H);
+  // Persistent canvas: the renderer redraws only the moving part into it, and every frame it is copied whole to the window and
+  // swapped, so Windows always gets a proper present (single-buffered drawing reached the screen in bursts).
+  GLuint canvasTex = 0;
+  auto makeCanvas = [&]() {
+    if (canvasTex) { glDeleteTextures(1, &canvasTex); glDeleteFramebuffers(1, &g_out); }
+    canvasTex = mkTex(6, GL_RGBA, GL_RGBA, GL_UNSIGNED_BYTE, g_W, g_H, GL_NEAREST);
+    glGenFramebuffers(1, &g_out); glBindFramebuffer(GL_FRAMEBUFFER, g_out);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, canvasTex, 0);
+    GLenum one = GL_COLOR_ATTACHMENT0; glDrawBuffers(1, &one); glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  };
+  auto present = [&]() {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_out); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, g_W, g_H, 0, 0, g_W, g_H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  };
+  makeCanvas(); r->resize(g_W, g_H);
   LARGE_INTEGER fq, t0; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&t0);
   auto phaseNow = [&]() { LARGE_INTEGER n; QueryPerformanceCounter(&n); double s = (double)(n.QuadPart - t0.QuadPart) / fq.QuadPart + 8.0; return fmod(s, cf("loopSeconds")) / cf("loopSeconds"); };
   if (offscreen) {                                                           // one frame to a file, for checking the look
-    glViewport(0, 0, g_W, g_H); r->draw(0.0 + 8.0 / cf("loopSeconds"), g_W, g_H, true); saveBmp(std::string(shot.begin(), shot.end()).c_str(), g_W, g_H); return 0;
+    glViewport(0, 0, g_W, g_H); r->draw(0.0 + 8.0 / cf("loopSeconds"), g_W, g_H, true); present(); saveBmp(std::string(shot.begin(), shot.end()).c_str(), g_W, g_H); return 0;
   }
   if (g_bench) {                                                             // time N frames back to back (no vsync) and write the average
     auto swap = (PFN_wglSwapIntervalEXT)wglGetProcAddress("wglSwapIntervalEXT"); if (swap) swap(0);
-    glViewport(0, 0, g_W, g_H); for (int i = 0; i < 10; i++) { r->draw(0.1, g_W, g_H, true); glFlush(); } glFinish();
+    glViewport(0, 0, g_W, g_H); for (int i = 0; i < 10; i++) { r->draw(0.1, g_W, g_H, true); present(); SwapBuffers(g_dc); } glFinish();
     LARGE_INTEGER a, b; QueryPerformanceCounter(&a); const int N = 150;
-    for (int i = 0; i < N; i++) { glViewport(0, 0, g_W, g_H); r->draw(i / (double)N, g_W, g_H, g_benchFull, i % 36, 36); glFlush(); } glFinish();
+    for (int i = 0; i < N; i++) { glViewport(0, 0, g_W, g_H); r->draw(i / (double)N, g_W, g_H, g_benchFull, i % 36, 36); present(); SwapBuffers(g_dc); } glFinish();
     QueryPerformanceCounter(&b); double ms = 1000.0 * (b.QuadPart - a.QuadPart) / fq.QuadPart / N;
     FILE* f = fopen("bench.txt", "a"); if (f) { fprintf(f, "%ls: %.2f ms/frame\n", ver.c_str(), ms); fclose(f); } return 0;
   }
@@ -435,7 +451,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
   for (;;) {
     DWORD wr = MsgWaitForMultipleObjects(1, &timer, FALSE, INFINITE, QS_ALLINPUT);
     MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { if (msg.message == WM_QUIT) goto done; TranslateMessage(&msg); DispatchMessageW(&msg); }
-    if (g_reattach) { g_reattach = false; if (!g_windowMode) { g_W = GetSystemMetrics(SM_CXSCREEN); g_H = GetSystemMetrics(SM_CYSCREEN); attachToDesktop(g_host); r->resize(g_W, g_H); needFirst = true; } }
+    if (g_reattach) { g_reattach = false; if (!g_windowMode) { g_W = GetSystemMetrics(SM_CXSCREEN); g_H = GetSystemMetrics(SM_CYSCREEN); attachToDesktop(g_host); makeCanvas(); r->resize(g_W, g_H); needFirst = true; } }
     if (wr != WAIT_OBJECT_0) continue;
     schedule();                                                              // aim the next frame before doing this one
     DWORD now = GetTickCount();
@@ -446,7 +462,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     needFirst = false;
     LARGE_INTEGER ta, tb; QueryPerformanceCounter(&ta);
     glViewport(0, 0, g_W, g_H); r->draw(phaseNow(), g_W, g_H, full, band, (int)fullEvery);
-    glFlush();
+    present(); SwapBuffers(g_dc);
     if (g_trace) {                                                           // real pacing: interval between frames and the cost of each draw call
       QueryPerformanceCounter(&tb); glFinish(); LARGE_INTEGER tc; QueryPerformanceCounter(&tc);
       static double prev = 0; static std::vector<double> ivl, cost; static std::vector<double> fullCost; double now_ = 1000.0 * ta.QuadPart / fq.QuadPart;
